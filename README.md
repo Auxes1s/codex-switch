@@ -16,6 +16,7 @@
 - [Why Authentication Used to Get Revoked](#-why-authentication-used-to-get-revoked)
 - [Architecture & State Sharing](#-architecture--state-sharing)
 - [Quick Start](#-quick-start)
+- [Claude Code companion](#claude-code-companion)
 - [Usage Guide](#-usage-guide)
   - [Profile Switching & Execution](#profile-switching--execution)
   - [Transparent Shell Integration](#transparent-shell-integration)
@@ -160,6 +161,69 @@ codex-switch work
 # Run Codex directly through the active profile
 codex-switch run -- exec "summarize project architecture"
 ```
+
+## Claude Code companion
+
+`claude-switch` manages Claude Code subscription logins and local conversations
+on macOS and Linux. It requires Python 3.9 or later and the native `claude` CLI.
+The POSIX installer can install the companion on its own.
+
+```sh
+./install.sh --claude
+claude-switch add personal --default
+claude-switch login second
+claude-switch status second
+claude-switch use second
+claude-switch run -- --model sonnet
+```
+
+`add personal --default` registers the login used by plain `claude`. Use
+`claude-switch add work --config-dir "$HOME/.claude-work"` to register a directory
+you already use. To create a new profile, run `claude-switch login <profile>`
+and select the desired subscription in the browser. Claude stores and refreshes
+its own credentials for each directory. `status` shows the native login method
+and the account details Claude reports. `list` shows the registered directories.
+`run <profile> -- <arguments>` selects a subscription for one launch.
+[Claude Code authentication](https://code.claude.com/docs/en/authentication#credential-management)
+
+### Search and resume local conversations
+
+```sh
+claude-switch resume second --search "thesis" --list
+claude-switch resume second --search "thesis"
+claude-switch resume second --last -- --model sonnet
+claude-switch resume second --last --fork
+```
+
+The picker searches titles, project directories, profiles, and session IDs.
+It lists sessions even when their source profiles are signed out. `--json`
+provides scriptable results. With redirected input or output, the default
+action lists matches. `--last` selects the newest match.
+
+Close the original session before continuing it with the same ID. The selected
+subscription receives its conversation context, and Claude appends new turns
+to the original transcript. Use `--fork` to work in parallel with a new session
+ID. If a project moved, pass its new location with `--cwd <directory>`.
+[Claude Code session management](https://code.claude.com/docs/en/sessions)
+
+### Track usage
+
+Run `claude-switch usage-config <profile>` to generate a `statusLine` setting.
+Add that property to the profile's `settings.json` while keeping its other
+settings. The generated command forwards the original input and display to any
+existing user status line. Use `--chain '<command>'` if your display is defined
+in a project settings file, and install the generated setting at that scope.
+
+`claude-switch dashboard` shows the last recorded five-hour and weekly limits,
+including observation age and reset time. Samples come from responses in
+sessions launched through `claude-switch run` or `resume`. Missing or expired
+windows show as unknown. Run `/usage` inside Claude Code to check the current
+subscription on demand. [Claude Code status-line data](https://code.claude.com/docs/en/statusline)
+
+The companion stores its registry and snapshots under
+`${XDG_CONFIG_HOME:-$HOME/.config}/claude-switch`. Set
+`CLAUDE_SWITCH_STATE_DIR` to use a different location or
+`CLAUDE_SWITCH_CLAUDE_BIN` to select another installed Claude Code executable.
 
 ---
 
@@ -520,6 +584,7 @@ python3 ./tests/migration.test.py
 python3 ./tests/diagnostics.test.py
 python3 ./tests/dashboard.test.py
 python3 ./tests/resume.test.py
+python3 ./tests/claude-switch.test.py
 ```
 
 Optional compatibility check against an installed Codex binary (POSIX):

@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""Launch Claude Code with a named subscription and find local conversations."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+import uuid
+
+
+AUTH_OVERRIDES = (
+    "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS", "ANTHROPIC_PROFILE", "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR", "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+)
+USAGE_WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
+METADATA_BYTES = 64 * 1024
+PAGE_SIZE = 20
+
+
+class SwitchError(Exception):
+    pass
+
+
+def display(value):
+    # Titles, paths and account labels from Claude are data in terminal output.
+    return " ".join("".join(" " if unicodedata.category(char).startswith("C") else char
+                            for char in str(value or "")).split())
+
+
+def read_json(path, default):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return json.load(stream)
+    except FileNotFoundError:
+        return default
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                     prefix=f".{path.name}.", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+@contextmanager
+def locked(path, busy=None, *, shared=False):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+        if busy:
+            mode |= fcntl.LOCK_NB
+        try:
+            fcntl.flock(descriptor, mode)
+        except BlockingIOError:
+            raise SwitchError(busy) from None
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def valid_name(name):
+    return re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", name) is not None
+
+
+def profile_name(name):
+    if not valid_name(name):
+        raise argparse.ArgumentTypeError("use 1–64 lowercase letters, numbers, dots, underscores or hyphens")
+    return name
+
+
+def config_directory(profile):
+    return Path(profile["config_dir"]) if profile["config_dir"] else Path.home() / ".claude"
+
+
+def same_directory(first, second):
+    return (first.resolve() == second.resolve()
+            or first.is_dir() and second.is_dir() and first.samefile(second))
+
+
+class Store:
+    def __init__(self):
+        config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        self.root = Path(os.environ.get("CLAUDE_SWITCH_STATE_DIR") or config_home / "claude-switch").expanduser().resolve()
+        self.registry = self.root / "profiles.json"
+        self.lock = self.root / "profiles.lock"
+
+    def read(self):
+        try:
+            data = read_json(self.registry, {"active": None, "profiles": {}})
+            profiles = data["profiles"]
+            active = data["active"]
+            if active is not None and active not in profiles:
+                raise ValueError("invalid active profile")
+            for name, profile in profiles.items():
+                path = profile["config_dir"]
+                if (not valid_name(name) or not isinstance(profile["generation"], str)
+                        or (path is not None and not Path(path).is_absolute())):
+                    raise ValueError("invalid profile")
+        except (AttributeError, TypeError, KeyError, ValueError) as error:
+            raise SwitchError(f"invalid profile registry at {self.registry}") from error
+        return data
+
+    @contextmanager
+    def edit(self):
+        with locked(self.lock):
+            data = self.read()
+            yield data
+            write_json(self.registry, data)
+
+    def add(self, name, *, default=False, existing=None, for_login=False):
+        with self.edit() as data:
+            profiles = data["profiles"]
+            if name in profiles:
+                if for_login:
+                    return
+                raise SwitchError(f"profile already exists: {name}")
+            path = self.root / "profiles" / name
+            if default:
+                path = None
+            elif existing is not None:
+                path = Path(existing).expanduser()
+                if not path.is_absolute() or not path.is_dir():
+                    raise SwitchError("--config-dir must name an existing absolute directory")
+            profile = {"config_dir": str(path) if path else None, "generation": uuid.uuid4().hex}
+            actual = config_directory(profile)
+            if path and same_directory(actual, Path.home() / ".claude"):
+                raise SwitchError("use --default to register ~/.claude with its native login")
+            if any(same_directory(config_directory(item), actual) for item in profiles.values()):
+                raise SwitchError("configuration directory is already assigned to a profile")
+            if path is not None and existing is None:
+                path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            profiles[name] = profile
+            if data["active"] is None:
+                data["active"] = name
+
+
+def select(data, name):
+    name = name or data["active"]
+    if not name:
+        raise SwitchError("select a profile with claude-switch use <profile>")
+    if name not in data["profiles"]:
+        raise SwitchError(f"unknown profile: {name}")
+    return name, data["profiles"][name]
+
+
+def native_environment(store, name, profile):
+    directory = config_directory(profile)
+    identity = directory / ".claude.json" if profile["config_dir"] else directory.parent / ".claude.json"
+    for path in (directory / ".credentials.json", identity):
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise SwitchError(f"profile {name} has a linked or non-regular auth file at {path}")
+    env = os.environ.copy()
+    for key in (*AUTH_OVERRIDES, "CLAUDE_CONFIG_DIR"):
+        env.pop(key, None)
+    if profile["config_dir"]:
+        env["CLAUDE_CONFIG_DIR"] = str(directory)
+    env.update(CLAUDE_SWITCH_STATE_DIR=str(store.root), CLAUDE_SWITCH_PROFILE=name,
+               CLAUDE_SWITCH_GENERATION=profile["generation"])
+    return env
+
+
+def claude_binary():
+    binary = shutil.which(os.environ.get("CLAUDE_SWITCH_CLAUDE_BIN", "claude"))
+    if not binary:
+        raise SwitchError("Claude Code executable not found")
+    return os.path.abspath(binary)
+
+
+def auth_status(binary, env, profile, cwd=None, flags=()):
+    try:
+        result = subprocess.run([binary, *flags, "auth", "status", "--json"], env=env, cwd=cwd,
+                                capture_output=True, text=True, timeout=10)
+        data = json.loads(result.stdout)
+        reported = data.get("configDirectory")
+        if (result.returncode not in (0, 1) or not isinstance(data["loggedIn"], bool)
+                or not isinstance(data["authMethod"], str) or (reported is not None and not isinstance(reported, str))):
+            raise ValueError("invalid auth status")
+    except (AttributeError, KeyError, TypeError, ValueError, subprocess.TimeoutExpired):
+        raise SwitchError("could not check subscription status with claude auth status") from None
+    if reported and Path(reported).resolve() != config_directory(profile).resolve():
+        raise SwitchError("Claude Code reported a different configuration directory")
+    return data
+
+
+def require_subscription(name, data):
+    if data["loggedIn"] and data["authMethod"] == "claude.ai" and data.get("apiProvider", "firstParty") == "firstParty":
+        return
+    if data["loggedIn"]:
+        raise SwitchError(f"{name} uses {display(data['authMethod'])} authentication. "
+                          "Check Claude settings for an overriding provider or credential.")
+    raise SwitchError(f"{name} is signed out. Run claude-switch login {name}.")
+
+
+def change_login(store, args):
+    name = args.profile
+    if args.command == "login":
+        store.add(name, for_login=True)
+    select(store.read(), name)
+    binary = claude_binary()
+    with locked(store.root / "auth" / name, f"authentication is already changing for {name}"):
+        with store.edit() as data:
+            _, profile = select(data, name)
+            # An open session from the previous login must not republish its quota.
+            profile["generation"] = uuid.uuid4().hex
+        env = native_environment(store, name, profile)
+        command = [binary, "auth", args.command]
+        if args.command == "login":
+            command.append("--claudeai")
+            if args.email:
+                command.extend(("--email", args.email))
+            if args.sso:
+                command.append("--sso")
+        result = subprocess.run(command, env=env)
+        if result.returncode == 0 and args.command == "login":
+            require_subscription(name, auth_status(binary, env, profile))
+        return result.returncode
+
+
+def launch_flags(native):
+    flags = []
+    for index, arg in enumerate(native):
+        if arg == "--":
+            break
+        option, equals, _ = arg.partition("=")
+        if option == "--bare":
+            raise SwitchError("bare mode requires its own credentials. Use Claude Code's normal subscription mode.")
+        if option in ("--settings", "--setting-sources"):
+            if equals:
+                flags.append(arg)
+            elif index + 1 < len(native):
+                flags.extend((arg, native[index + 1]))
+    return flags
+
+
+def prepare_launch(store, name, native, cwd=None):
+    binary = claude_binary()
+    with locked(store.root / "auth" / name, f"authentication is already changing for {name}", shared=True):
+        _, profile = select(store.read(), name)
+        env = native_environment(store, name, profile)
+        if native not in (["--help"], ["-h"], ["--version"], ["-v"]):
+            status = auth_status(binary, env, profile, cwd, launch_flags(native))
+            require_subscription(name, status)
+    return binary, env
+
+
+def session_records(path, size):
+    # Small head/tail reads cover launch metadata and titles added on rename.
+    with path.open("rb") as stream:
+        head = stream.read(METADATA_BYTES)
+        chunks = [head]
+        if len(head) < size <= 2 * METADATA_BYTES:
+            chunks = [head + stream.read(METADATA_BYTES)]
+        elif size > 2 * METADATA_BYTES:
+            stream.seek(size - METADATA_BYTES - 1)
+            tail = stream.read(METADATA_BYTES + 1)
+            chunks = [head.rsplit(b"\n", 1)[0] if b"\n" in head else b""]
+            chunks.append(tail.split(b"\n", 1)[-1] if b"\n" in tail else b"")
+    for chunk in chunks:
+        for line in chunk.splitlines():
+            try:
+                record = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if isinstance(record, dict) and not record.get("isSidechain"):
+                yield record
+
+
+def session_metadata(path, size):
+    title = {}
+    cwd = None
+    prompt = ""
+    has_messages = False
+    for record in session_records(path, size):
+        kind = record.get("type")
+        if kind in ("user", "assistant"):
+            has_messages = True
+            directory = record.get("cwd")
+            if not cwd and isinstance(directory, str) and "\0" not in directory and Path(directory).is_absolute():
+                cwd = directory
+        if not prompt and kind == "user" and not record.get("isMeta"):
+            message = record.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, list):
+                content = next((item.get("text") for item in content
+                                if isinstance(item, dict) and item.get("type") == "text"), None)
+            if isinstance(content, str) and not content.lstrip().startswith("<"):
+                prompt = display(content)[:160]
+        for field in ("customTitle", "aiTitle", "summary"):
+            value = record.get(field)
+            if isinstance(value, str) and value.strip():
+                title[field] = display(value)[:160]
+    if not has_messages:
+        return None
+    return (title.get("customTitle") or title.get("aiTitle") or title.get("summary") or prompt
+            or (Path(cwd).name if cwd else "Untitled session"), cwd)
+
+
+def discover(profiles):
+    sessions = {}
+    for name, profile in sorted(profiles.items()):
+        try:
+            projects = (config_directory(profile) / "projects").resolve()
+        except (OSError, RuntimeError):
+            continue
+        for candidate in projects.glob("*/*.jsonl"):
+            try:
+                session_id = str(uuid.UUID(candidate.stem))
+                path = candidate.resolve(strict=True)
+                if session_id != candidate.stem or not path.is_relative_to(projects):
+                    continue
+                info = path.stat()
+                if not stat.S_ISREG(info.st_mode) or not info.st_size:
+                    continue
+                key = (info.st_dev, info.st_ino)
+                if key in sessions:
+                    if name not in sessions[key]["sources"]:
+                        sessions[key]["sources"].append(name)
+                    continue
+                metadata = session_metadata(path, info.st_size)
+            except (OSError, RuntimeError, ValueError):
+                # A file can disappear during Claude's retention sweep.
+                continue
+            if metadata:
+                title, cwd = metadata
+                sessions[key] = {"id": session_id, "title": title, "cwd": cwd, "path": str(path),
+                                 "sources": [name], "updated_at": info.st_mtime}
+    return sorted(sessions.values(), key=lambda session: (-session["updated_at"], session["path"]))
+
+
+def filtered(sessions, query):
+    terms = query.casefold().split()
+    matches = []
+    for session in sessions:
+        haystack = " ".join([session["title"], session["cwd"] or "", session["id"], *session["sources"]]).casefold()
+        if all(term in haystack for term in terms):
+            matches.append(session)
+    return matches
+
+
+def render_sessions(sessions, start=0):
+    for number, session in enumerate(sessions, start + 1):
+        updated = datetime.fromtimestamp(session["updated_at"]).strftime("%Y-%m-%d %H:%M")
+        source = ", ".join(session["sources"])
+        print(f"{number:>3}. {session['title']}  [{source}]")
+        print(f"     {updated}  {display(session['cwd']) or 'unknown directory'}  {session['id']}")
+
+
+def pick_session(sessions, query, name):
+    start = 0
+    while True:
+        matches = filtered(sessions, query)
+        page = matches[start:start + PAGE_SIZE]
+        print(f"\n{len(matches)} local conversations. Resume under {name}.")
+        render_sessions(page, start)
+        print("Enter a number to resume, /text to search, n/p for pages, or q to cancel.")
+        try:
+            answer = input("> ").strip()
+        except EOFError:
+            return None
+        if answer == "q":
+            return None
+        if answer.startswith("/"):
+            query, start = answer[1:], 0
+        elif answer == "n" and start + PAGE_SIZE < len(matches):
+            start += PAGE_SIZE
+        elif answer == "p":
+            start = max(0, start - PAGE_SIZE)
+        elif len(answer) <= 10 and answer.isdecimal() and 1 <= int(answer) <= len(matches):
+            return matches[int(answer) - 1]
+
+
+def resume_session(store, args, native):
+    data = store.read()
+    name, _ = select(data, args.profile)
+    sessions = discover(data["profiles"])
+    matches = filtered(sessions, args.search)
+    if args.json:
+        print(json.dumps({"profile": name, "sessions": matches}, indent=2))
+        return 0
+    if args.list or (not args.last and not (sys.stdin.isatty() and sys.stdout.isatty())):
+        if not matches:
+            print("No matching local conversations.")
+        render_sessions(matches)
+        return 0
+    if args.last and not matches:
+        raise SwitchError("no matching local conversations")
+    session = matches[0] if args.last else pick_session(sessions, args.search, name)
+    if not session:
+        return 0
+    path = Path(session["path"])
+    if not path.is_file():
+        raise SwitchError("the transcript is no longer available")
+    directory = args.cwd or session["cwd"]
+    if not directory or not Path(directory).is_dir():
+        raise SwitchError("the original project directory is unavailable. Specify --cwd <directory>.")
+    for argument in native:
+        if argument == "--":
+            break
+        if argument.split("=", 1)[0] in ("--resume", "-r", "--continue", "-c", "--session-id",
+                                          "--fork-session", "--bg", "--background", "--desktop"):
+            raise SwitchError("the shared picker selects the session and launches it in the terminal. Use --fork to branch it.")
+    resume_flags = ["--resume", str(path)]
+    binary, env = prepare_launch(store, name, [*resume_flags, *native], directory)
+    if name not in session["sources"]:
+        print(f"Resuming {', '.join(session['sources'])} → {name} in {display(directory)}",
+              file=sys.stderr, flush=True)
+    command = [binary, *resume_flags]
+    if args.fork:
+        return subprocess.run([*command, "--fork-session", *native], env=env, cwd=directory).returncode
+    lock = store.root / "resumes" / session["id"]
+    with locked(lock, "this conversation is already open through claude-switch. Close it or use --fork.") as fd:
+        return subprocess.run([*command, *native], env=env, cwd=directory, pass_fds=(fd,)).returncode
+
+
+def rate_windows(payload, now):
+    if not isinstance(payload, dict) or not isinstance(payload.get("rate_limits"), dict):
+        return {}
+    windows = {}
+    for key in USAGE_WINDOWS:
+        window = payload["rate_limits"].get(key)
+        if not isinstance(window, dict):
+            continue
+        used, reset = window.get("used_percentage"), window.get("resets_at")
+        if type(used) in (int, float) and 0 <= used <= 100 and type(reset) is int and now < reset < 253402300799:
+            windows[key] = {"used_percentage": used, "resets_at": reset}
+    return windows
+
+
+def saved_usage(store, name, profile, now):
+    try:
+        saved = read_json(store.root / "usage" / f"{name}.json", {})
+        if saved["generation"] != profile["generation"]:
+            return {}
+        return {key: dict(window, observed_at=saved["rate_limits"][key]["observed_at"])
+                for key, window in rate_windows(saved, now).items()
+                if type(saved["rate_limits"][key].get("observed_at")) is int}
+    except (OSError, KeyError, TypeError, ValueError):
+        return {}
+
+
+def record_usage(store, name, windows, now):
+    generation = os.environ.get("CLAUDE_SWITCH_GENERATION")
+    if not windows or not generation or os.environ.get("CLAUDE_SWITCH_PROFILE") != name:
+        return
+    with locked(store.lock):
+        _, profile = select(store.read(), name)
+        if profile["generation"] != generation:
+            return
+        previous = saved_usage(store, name, profile, now)
+        updated = previous.copy()
+        for key, window in windows.items():
+            last = previous.get(key, {})
+            if any(last.get(field) != value for field, value in window.items()):
+                updated[key] = dict(window, observed_at=now)
+        if updated != previous:
+            write_json(store.root / "usage" / f"{name}.json",
+                       {"generation": generation, "rate_limits": updated})
+
+
+def statusline(store, args):
+    raw = sys.stdin.buffer.read()
+    now = int(time.time())
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        payload = {}
+    windows = rate_windows(payload, now)
+    try:
+        record_usage(store, args.profile, windows, now)
+    except (OSError, SwitchError):
+        # Rendering the existing status line still works if caching fails.
+        pass
+    if args.chain is not None:
+        return subprocess.run(["/bin/sh", "-c", args.chain], input=raw).returncode
+    gauges = [f"{USAGE_WINDOWS[key]} {window['used_percentage']:.0f}%" for key, window in windows.items()]
+    print(" | ".join([args.profile, *gauges]))
+    return 0
+
+
+def usage_config(store, args):
+    name, profile = select(store.read(), args.profile)
+    path = config_directory(profile) / "settings.json"
+    try:
+        current = read_json(path, {}).get("statusLine", {})
+        if not isinstance(current, dict):
+            raise ValueError("invalid statusLine")
+    except (AttributeError, ValueError):
+        raise SwitchError(f"could not read statusLine settings in {path}") from None
+    launcher = [str(Path(__file__).resolve()), "statusline", name]
+    prior = current.get("command")
+    if args.chain is None and isinstance(prior, str):
+        try:
+            previous_launcher = shlex.split(prior)
+        except ValueError:
+            previous_launcher = []
+        if previous_launcher[:3] == launcher:
+            print(json.dumps({"statusLine": current}, indent=2))
+            return 0
+    chain = args.chain if args.chain is not None else prior
+    if isinstance(chain, str) and chain:
+        launcher.append(f"--chain={chain}")
+    print(json.dumps({"statusLine": dict(current, type="command", command=shlex.join(launcher))}, indent=2))
+    return 0
+
+
+def dashboard(store, data, as_json):
+    now = int(time.time())
+    profiles = [{"profile": name, "active": name == data["active"],
+                 "rate_limits": saved_usage(store, name, profile, now)}
+                for name, profile in sorted(data["profiles"].items())]
+    if as_json:
+        print(json.dumps(profiles, indent=2))
+        return 0
+    for row in profiles:
+        cells = []
+        for key, label in USAGE_WINDOWS.items():
+            window = row["rate_limits"].get(key)
+            if window:
+                local = datetime.fromtimestamp(window["resets_at"]).strftime("%b %d %H:%M")
+                age = max(0, now - window["observed_at"]) // 60
+                cells.append(f"{label} {window['used_percentage']:.0f}% used, resets {local}, recorded {age}m ago")
+            else:
+                cells.append(f"{label} unknown")
+        marker = " (active)" if row["active"] else ""
+        print("  |  ".join([row["profile"] + marker, *cells]))
+    if not profiles:
+        print("No profiles registered.")
+    return 0
+
+
+def parser_for_commands():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    add = commands.add_parser("add", help="register a Claude Code configuration")
+    add.add_argument("profile", type=profile_name)
+    source = add.add_mutually_exclusive_group()
+    source.add_argument("--default", action="store_true", help="use plain Claude Code's ~/.claude login")
+    source.add_argument("--config-dir", metavar="PATH", help="attach an existing config directory")
+    login = commands.add_parser("login", help="sign in to a named subscription")
+    login.add_argument("profile", type=profile_name)
+    login.add_argument("--email")
+    login.add_argument("--sso", action="store_true")
+    for command, description in (("logout", "sign out of a named profile"), ("use", "select a default profile")):
+        commands.add_parser(command, help=description).add_argument("profile", type=profile_name)
+    for command, description in (
+        ("status", "verify the subscription login"),
+        ("run", "launch Claude Code with optional arguments after --"),
+        ("resume", "search and resume local conversations from any registered profile"),
+        ("usage-config", "print an opt-in status line configuration"),
+    ):
+        commands.add_parser(command, help=description).add_argument("profile", nargs="?", type=profile_name)
+    commands.add_parser("list", help="list registered profiles")
+    commands.add_parser("current", help="print the selected profile")
+    commands.choices["status"].add_argument("--json", action="store_true")
+    resume = commands.choices["resume"]
+    resume.add_argument("--search", default="", metavar="TEXT")
+    resume.add_argument("--cwd", metavar="PATH", help="override the original project directory")
+    resume.add_argument("--fork", action="store_true", help="use a new session ID")
+    output = resume.add_mutually_exclusive_group()
+    for flag in ("--list", "--json", "--last"):
+        output.add_argument(flag, action="store_true")
+    commands.choices["usage-config"].add_argument("--chain", metavar="COMMAND", help="use this existing status line command")
+    hook = commands.add_parser("statusline", help="process Claude Code status line data on stdin")
+    hook.add_argument("profile", type=profile_name)
+    hook.add_argument("--chain", metavar="COMMAND")
+    commands.add_parser("dashboard", help="show last recorded subscription usage").add_argument("--json", action="store_true")
+    return parser
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    native = []
+    if argv and argv[0] in ("run", "resume") and "--" in argv:
+        index = argv.index("--")
+        argv, native = argv[:index], argv[index + 1:]
+    args = parser_for_commands().parse_args(argv)
+    store = Store()
+    command = args.command
+    if command in ("login", "logout"):
+        return change_login(store, args)
+    if command == "add":
+        store.add(args.profile, default=args.default, existing=args.config_dir)
+        print(f"Registered {args.profile}.")
+        return 0
+    if command == "use":
+        with store.edit() as data:
+            data["active"], _ = select(data, args.profile)
+        print(f"Selected {args.profile}.")
+        return 0
+    if command == "resume":
+        return resume_session(store, args, native)
+    if command == "statusline":
+        return statusline(store, args)
+    if command == "usage-config":
+        return usage_config(store, args)
+    data = store.read()
+    if command == "list":
+        for name, profile in sorted(data["profiles"].items()):
+            active = " (active)" if name == data["active"] else ""
+            print(f"{name}{active}\t{display(config_directory(profile))}")
+        return 0
+    if command == "current":
+        print(select(data, None)[0])
+        return 0
+    if command == "dashboard":
+        return dashboard(store, data, args.json)
+    name, profile = select(data, args.profile)
+    if command == "status":
+        binary = claude_binary()
+        env = native_environment(store, name, profile)
+        status = auth_status(binary, env, profile)
+        fields = ("loggedIn", "authMethod", "apiProvider", "configDirectory",
+                  "email", "orgName", "organizationName", "subscriptionType")
+        if args.json:
+            print(json.dumps({key: status[key] for key in fields if key in status}, indent=2))
+        else:
+            label = [display(status.get(key)) for key in ("email", "orgName", "organizationName", "subscriptionType")]
+            print("  ".join(dict.fromkeys(filter(None, [name, display(status["authMethod"]), *label]))))
+        require_subscription(name, status)
+        return 0
+    binary, env = prepare_launch(store, name, native)
+    os.execve(binary, [binary, *native], env)
+
+
+if __name__ == "__main__":
+    try:
+        status = main()
+        sys.exit(status if status >= 0 else 128 - status)
+    except (SwitchError, OSError) as error:
+        print(f"claude-switch: {display(error)}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
