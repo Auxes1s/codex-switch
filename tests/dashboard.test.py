@@ -251,7 +251,8 @@ for line in sys.stdin:
             self.assertEqual(result["email"], "test@example.com")
             self.assertEqual(result["rate_limits"]["rateLimits"]["primary"]["usedPercent"], 25)
             with patch.dict(os.environ, {"RPC_TEST_SECRET": "1"}):
-                result = dashboard.query_codex_profile("work", tmpdir, str(launcher), timeout=0.2)
+                # The stub answers at once; a slow machine still needs time to start it.
+                result = dashboard.query_codex_profile("work", tmpdir, str(launcher), timeout=5)
                 self.assertEqual(result["status"], "auth_expired")
                 self.assertNotIn("SECRET", json.dumps(result))
             with patch.dict(os.environ, {"RPC_TEST_SILENT": "1"}):
@@ -665,6 +666,25 @@ for line in sys.stdin:
 
             data = dashboard.fetch_all_profiles_dashboard(tmpdir, "nonexistent-codex", timeout=1)
             self.assertEqual(data["summary"]["recommended"], "personal")
+
+    def test_unknown_quota_is_never_recommended_over_a_known_one(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            Path(tmpdir, ".codex").mkdir()
+            Path(tmpdir, ".codex", ".codex-switch-active").write_text("known\n")
+            now, cache = time.time(), {}
+            for name, windows in (("known", {"primary": {"usedPercent": 95, "resetsAt": now + 60}}), ("mystery", {})):
+                Path(tmpdir, f".codex-{name}").mkdir()
+                Path(tmpdir, f".codex-{name}", "auth.json").write_text("{}")
+                cache[name] = {"cached_at": now, "data": {"status": "ok", "rate_limits": {"rateLimits": windows}}}
+            dashboard.save_quota_cache(os.path.join(tmpdir, ".codex", ".quota-cache.json"), cache)
+            data = dashboard.fetch_all_profiles_dashboard(tmpdir, "nonexistent-codex")
+            self.assertEqual((data["summary"]["recommended"], data["summary"]["recommended_detail"]), ("known", "5% quota left"))
+            Path(tmpdir, ".codex-known", "auth.json").unlink()
+            data = dashboard.fetch_all_profiles_dashboard(tmpdir, "nonexistent-codex")
+            self.assertEqual((data["summary"]["recommended"], data["summary"]["recommended_detail"]), ("mystery", "quota unknown"))
+            text = dashboard.render_terminal(data, use_color=False)
+            self.assertIn("quota is unknown for every account that is ready", text)
+            self.assertIn("unknown; Codex did not report it", text)
 
     def test_failed_and_partial_queries_never_poison_quota_cache(self):
         with tempfile.TemporaryDirectory() as tmpdir:

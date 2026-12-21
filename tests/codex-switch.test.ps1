@@ -105,6 +105,8 @@ $env:CODEX_SWITCH_CAPTURE = $Capture
 & $SwitchCommand personal
 if ((Get-Command codex).CommandType -ne 'Function') { throw 'switch did not install a codex function in the current PowerShell process' }
 codex --version
+$env:CODEX_SWITCH_CAPTURE = $Capture + '-word'
+codex work
 '@ | Set-Content -LiteralPath $sameShell -Encoding UTF8
     $sameShellCapture = Join-Path $root 'same-shell-capture'
     $result = Invoke-Process $shell @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$sameShell,$command,$testHome,$stub,$sameShellCapture) @{
@@ -113,6 +115,8 @@ codex --version
     Assert-Equal '0' ([string] $result.ExitCode) "same-shell switch failed: $($result.Stderr)"
     Assert-Equal "$testHome-personal" (First-Line "$sameShellCapture.home") 'same-shell codex bypassed selected profile'
     Assert-True ((Get-Content -LiteralPath "$sameShellCapture.args") -contains '--no-daemon') 'same-shell codex bypassed daemon flag'
+    Assert-Equal "$testHome-personal" (First-Line "$sameShellCapture-word.home") 'a one-word prompt was taken for an account'
+    Assert-Equal 'work' (@(Get-Content -LiteralPath "$sameShellCapture-word.args")[-1]) 'a one-word prompt was lost'
     $shellInit = Invoke-Switch $testHome @('shell-init')
     Assert-True ($shellInit.ExitCode -eq 0 -and $shellInit.Stdout -match 'codex-switch\.ps1' -and $shellInit.Stdout -notmatch 'codex-switch\.cmd') 'PowerShell shell integration still uses the cmd launcher'
 
@@ -149,6 +153,64 @@ function global:codex { throw 'selected shell function instead of external Codex
     Assert-Equal 'personal-auth' (First-Line (Join-Path "$testHome-personal" 'auth.json')) 'run changed another profile'
     Assert-Equal 'central-auth' (First-Line (Join-Path $testHome 'auth.json')) 'run changed central auth'
 
+    Assert-Equal 'personal' (First-Line (Join-Path $testHome '.codex-switch-active')) 'run changed the active profile'
+    foreach ($case in @(@('run','work','--','exec','a b','-c','x=1'), @('run','work','exec','a b','-c','x=1'))) {
+        $result = Invoke-Switch $testHome $case @{ CODEX_SWITCH_CODEX_BIN = $stub; CODEX_SWITCH_CAPTURE = $capture }
+        Assert-Equal '0' ([string] $result.ExitCode) "run with native arguments failed: $($result.Stderr)"
+        $native = @(Get-Content -LiteralPath "$capture.args")
+        Assert-Equal 'exec|a b|-c|x=1' ($native[($native.Count - 4)..($native.Count - 1)] -join '|') 'run changed the native arguments'
+    }
+
+    [void] [IO.Directory]::CreateDirectory("$testHome-menu")
+    Write-Text (Join-Path "$testHome-menu" 'auth.json') 'menu-auth'
+    $result = Invoke-Switch $testHome @('menu')
+    Assert-Equal 'menu' (First-Line (Join-Path $testHome '.codex-switch-active')) "an account called menu could not be selected: $($result.Stderr)"
+    [void] (Invoke-Switch $testHome @('personal'))
+    [void] (Invoke-Switch $testHome @('remove','menu'))
+    foreach ($nameless in @('switch','login')) {
+        $result = Invoke-Switch $testHome @($nameless)
+        Assert-True ($result.ExitCode -eq 64 -and $result.Stderr -match 'profile') "$nameless without a name: $($result.ExitCode) $($result.Stderr)"
+    }
+    $result = Invoke-Switch $testHome @()
+    Assert-True ($result.ExitCode -eq 64 -and $result.Stderr -match 'a command or profile is required') "no arguments outside a terminal: $($result.ExitCode) $($result.Stderr)"
+    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    foreach ($case in @(@{ Arguments = @('wrok'); Hint = 'Did you mean work' }, @{ Arguments = @('status','wrok'); Hint = 'Did you mean work' },
+                        @{ Arguments = @('resume','wrok'); Hint = 'Did you mean work' }, @{ Arguments = @('resme','--last'); Hint = 'Did you mean resume' },
+                        @{ Arguments = @('work','--model','x'); Hint = 'codex-switch run work' })) {
+        $result = Invoke-Switch $testHome $case.Arguments @{ CODEX_SWITCH_PYTHON = $python }
+        Assert-True ($result.ExitCode -ne 0 -and $result.Stderr -match $case.Hint) "no useful hint for $($case.Arguments -join ' '): $($result.Stderr)"
+    }
+    # The Microsoft Store placeholder for Python must not be taken for the real one.
+    $storeApps = Join-Path (Join-Path $root 'fake') 'WindowsApps'
+    [void] [IO.Directory]::CreateDirectory($storeApps)
+    foreach ($name in @('python3','python')) {
+        $placeholder = Join-Path $storeApps ($name + '.cmd')
+        [IO.File]::WriteAllText($placeholder, "@echo Python was not found 1>&2`r`n@exit /b 9009`r`n")
+    }
+    $result = Invoke-Switch $testHome @('wrok') @{ PATH = $storeApps + [IO.Path]::PathSeparator + (Split-Path -Parent $python) + [IO.Path]::PathSeparator + $env:PATH }
+    Assert-True ($result.Stderr -match 'Did you mean work') "the Store placeholder was used as Python: $($result.Stderr)"
+    $menuHelper = Join-Path $root 'menu-helper.py'
+    Write-Text $menuHelper 'import json, sys; print(json.dumps(sys.argv[1:])); sys.exit(5)'
+    $result = Invoke-Switch $testHome @('continue','--fork','--','--model','x') @{ CODEX_SWITCH_PYTHON = $python; CODEX_SWITCH_MENU_HELPER = $menuHelper; CODEX_SWITCH_CODEX_BIN = 'my-codex' }
+    Assert-Equal '5' ([string] $result.ExitCode) 'continue lost the exit status'
+    Assert-Equal (@($testHome,'my-codex','continue','--fork','--','--model','x') -join '|') ((@($result.Stdout | ConvertFrom-Json) | ForEach-Object { $_ }) -join '|') 'continue changed its arguments'
+
+    $completions = (Invoke-Switch $testHome @('__complete','resume','p')).Stdout -split "`r?`n"
+    Assert-True ($completions -contains "personal`taccount") 'completion omitted an account'
+    Assert-True ((Invoke-Switch $testHome @('__complete','')).Stdout -match '(?m)^continue\t.+' ) 'completion omitted a command'
+    $completionShell = Join-Path $root 'completion-shell.ps1'
+    @'
+param([string] $Bin, [string] $TestCodexHome)
+$env:CODEX_HOME = $TestCodexHome
+$env:PATH = $Bin + [IO.Path]::PathSeparator + $env:PATH
+. (Join-Path $Bin 'switch-completion.ps1')
+foreach ($line in @('codex-switch resume --fo', 'codex-switch switch per')) {
+    (TabExpansion2 $line -cursorColumn $line.Length).CompletionMatches | ForEach-Object { $_.CompletionText }
+}
+'@ | Set-Content -LiteralPath $completionShell -Encoding UTF8
+    $result = Invoke-Process $shell @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$completionShell,(Join-Path $repo 'bin'),$testHome)
+    Assert-Equal '--fork|personal' (($result.Stdout -split "`r?`n") -join '|') "Tab completion failed: $($result.Stderr)"
+
     $result = Invoke-Switch $testHome @('add','new')
     Assert-True ($result.Stdout -match 'Added and selected Codex profile: new') "add confirmation is incorrect: $($result.Stdout) $($result.Stderr)"
     Assert-True (-not [IO.File]::Exists((Join-Path "$testHome-new" 'auth.json'))) 'add copied credentials'
@@ -184,6 +246,26 @@ function global:codex { throw 'selected shell function instead of external Codex
     Assert-Equal 'new-work-auth' (First-Line (Join-Path "$loginHome-work" 'auth.json')) 'staged login did not publish credentials'
     Assert-Equal 'ahrinavi.online' (First-Line (Join-Path "$loginHome-work" '.codex-switch-expected-domain')) 'expected domain was not saved'
     Assert-Equal 'work' (First-Line (Join-Path $loginHome '.codex-switch-active')) 'staged login did not select work'
+
+    $cancelHome = New-Home 'cancelled-login'
+    Write-Text (Join-Path $cancelHome '.codex-switch-active') 'personal'
+    Write-Text (Join-Path $cancelHome '.codex-switch-auth-isolation-v1') 'complete'
+    $cancelStub = Join-Path $root 'cancel-stub.ps1'
+    'Remove-Item -LiteralPath (Join-Path $env:CODEX_HOME "auth.json") -ErrorAction SilentlyContinue; exit 1' | Set-Content -LiteralPath $cancelStub -Encoding UTF8
+    foreach ($account in @('personal','work','brand-new')) {
+        $result = Invoke-Switch $cancelHome @('login',$account) @{ CODEX_SWITCH_CODEX_BIN = $cancelStub }
+        Assert-True ($result.ExitCode -ne 0 -and $result.Stderr -match 'nothing changed\. The active account is still personal\.') "cancelled login was not explained: $($result.Stderr)"
+    }
+    Assert-Equal 'personal' (First-Line (Join-Path $cancelHome '.codex-switch-active')) 'cancelled login changed the active profile'
+    Assert-Equal 'personal-auth' (First-Line (Join-Path "$cancelHome-personal" 'auth.json')) 'cancelled login lost the saved login'
+    Assert-Equal 'work-auth' (First-Line (Join-Path "$cancelHome-work" 'auth.json')) 'cancelled login lost another login'
+    Assert-True (-not [IO.Directory]::Exists("$cancelHome-brand-new")) 'cancelled login left a new profile behind'
+    $result = Invoke-Switch $cancelHome @('login','work') @{
+        CODEX_SWITCH_CODEX_BIN = $stub; CODEX_SWITCH_CAPTURE = (Join-Path $root 'keep-capture'); CODEX_SWITCH_LOGIN_DOMAIN = 'example.com'; CODEX_SWITCH_KEEP_ACTIVE = '1'
+    }
+    Assert-Equal '0' ([string] $result.ExitCode) "login for one command failed: $($result.Stderr)"
+    Assert-Equal 'new-work-auth' (First-Line (Join-Path "$cancelHome-work" 'auth.json')) 'login for one command was not saved'
+    Assert-Equal 'personal' (First-Line (Join-Path $cancelHome '.codex-switch-active')) 'login for one command changed the active profile'
 
     $legacy = New-Home 'legacy'
     Write-Text (Join-Path $legacy '.codex-switch-active') 'personal'
@@ -233,7 +315,6 @@ function global:codex { throw 'selected shell function instead of external Codex
     $rotationHome = New-Home 'quota rotation with spaces'
     Write-Text (Join-Path $rotationHome '.codex-switch-auth-isolation-v1') 'complete'
     Write-Text (Join-Path $rotationHome '.codex-switch-active') 'personal'
-    $python = (Get-Command python -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $timestamp = ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds())
     $cache = @{}
     foreach ($name in @('personal', 'work')) {
@@ -273,6 +354,14 @@ function global:codex { throw 'selected shell function instead of external Codex
     Assert-Equal '0' ([string] $result.ExitCode) "shared search failed: $($result.Stderr)"
     Assert-True ($result.Stdout -match 'B10 bindings') 'shared search lost the title query'
     Assert-Equal $resumeMarker (First-Line (Join-Path $testHome '.codex-switch-active')) 'shared search changed active selection'
+    $conversation = '01a1d6f2-6db7-76b0-a8dc-0c68fdbea1bf'
+    Write-Text (Join-Path $testHome '.codex-switch-active') 'personal'
+    foreach ($case in @(@{ Arguments = @('resume',$conversation); Profile = 'personal' }, @{ Arguments = @('resume','work',$conversation); Profile = 'work' })) {
+        $result = Invoke-Switch $testHome ($case.Arguments + @('--fork','--cwd','C:\some folder')) @{ CODEX_SWITCH_PYTHON = $python; CODEX_SWITCH_RESUME_HELPER = $resumeHelper; CODEX_SWITCH_CODEX_BIN = $stub }
+        $passed = @($result.Stdout | ConvertFrom-Json) | ForEach-Object { $_ }
+        Assert-True (($passed -join '|') -like "*--profile|$($case.Profile)|*|$conversation|--fork|--cwd|C:\some folder") "resume by ID changed its arguments: $($result.Stdout) $($result.Stderr)"
+    }
+    Write-Text (Join-Path $testHome '.codex-switch-active') $resumeMarker
     foreach ($pickerArguments in @(@('run','personal','resume'), @('run','personal','resume','--all'), @('run','personal','resume','--last'))) {
         $result = Invoke-Switch $testHome $pickerArguments @{
             CODEX_SWITCH_PYTHON = $python; CODEX_SWITCH_RESUME_HELPER = $resumeHelper; CODEX_SWITCH_CODEX_BIN = $stub
@@ -285,9 +374,10 @@ function global:codex { throw 'selected shell function instead of external Codex
     $install = Join-Path $root 'installed\bin'
     $result = Invoke-Process $shell @('-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',$installer,'-NoPathUpdate') @{ CODEX_SWITCH_INSTALL_DIR = $install }
     Assert-Equal '0' ([string] $result.ExitCode) 'installer failed'
-    foreach ($name in @('codex-switch.ps1', 'codex-switch.cmd', 'codex-switch-migrate.py', 'codex-switch-diagnose.py', 'codex-switch-dashboard.py', 'codex-switch-resume.py')) {
+    foreach ($name in @('codex-switch.ps1', 'codex-switch.cmd', 'codex-switch-migrate.py', 'codex-switch-diagnose.py', 'codex-switch-dashboard.py', 'codex-switch-resume.py', 'codex-switch-menu.py', 'switch-ui.py', 'switch-completion.ps1')) {
         Assert-True ([IO.File]::Exists((Join-Path $install $name))) "installer omitted $name"
     }
+    Assert-True ($result.Stdout -notmatch 'Updated .*profile\.ps1') 'the installer edited the PowerShell profile without asking'
     $installedCommand = Join-Path $install 'codex-switch.cmd'
     $result = Invoke-Process $installedCommand @('list') @{ CODEX_HOME = $testHome }
     Assert-Equal '0' ([string] $result.ExitCode) "installed launcher failed: $($result.Stderr)"

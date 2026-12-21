@@ -7,7 +7,24 @@
 [![Codex Verified](https://img.shields.io/badge/Codex%20CLI-0.179.0-success)](https://github.com/openai/codex/releases/tag/rust-v0.179.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-Switch between ChatGPT accounts in the Codex CLI, resume local conversations across profiles, and compare rate limits in a terminal dashboard. Each profile keeps its own credentials.
+Switch between ChatGPT accounts in the Codex CLI, resume local conversations across profiles, and compare rate limits in a terminal dashboard. Each profile keeps its own credentials. `claude-switch` does the same for Claude Code.
+
+There is nothing to memorize: run `codex-switch` or `claude-switch` on its own and pick with the arrow keys.
+
+```text
+codex-switch
+Active account: work
+
+❯ Switch account
+  Resume a conversation         this folder's first
+  Continue on the best account  after hitting a limit
+  Open Codex
+  Sign in
+  Check quota
+  Quit
+```
+
+[Terminal transcripts of every flow](docs/terminal-transcripts.md)
 
 ---
 
@@ -19,10 +36,14 @@ Switch between ChatGPT accounts in the Codex CLI, resume local conversations acr
 - [Quick Start](#-quick-start)
 - [Claude Code companion](#claude-code-companion)
 - [Usage Guide](#-usage-guide)
+  - [The Menu](#the-menu)
+  - [After Hitting a Limit](#after-hitting-a-limit)
   - [Profile Switching & Execution](#profile-switching--execution)
+  - [Resuming Conversations](#resuming-conversations)
+  - [Fixes on the Spot](#fixes-on-the-spot)
   - [Transparent Shell Integration](#transparent-shell-integration)
-  - [Live Usage & Rate Limits Dashboard](#live-usage--rate-limits-dashboard)
-  - [Smart Quota Rotation (next / auto)](#smart-quota-rotation-next--auto)
+  - [Live Usage & Rate Limits Dashboard](#-live-usage--rate-limits-dashboard)
+  - [Smart Quota Rotation (next / auto)](#-smart-quota-rotation-next--auto)
 - [Enterprise Safety & Domain Guards](#-enterprise-safety--domain-guards)
 - [Post-Failure Auth Diagnostics](#-post-failure-auth-diagnostics)
 - [Full Command Reference](#-full-command-reference)
@@ -38,11 +59,13 @@ When juggling multiple ChatGPT accounts (such as a personal subscription, an ent
 
 `codex-switch` provides an isolated credential architecture for multi-account management:
 
+- 🧭 **Arrow-Key Menu**: Run the command on its own to switch, resume, sign in or check quota. After a switch it offers to open Codex.
+- ⏭️ **One Command After a Limit (`continue`)**: Moves to the account with the most quota left and reopens the conversation you were just in.
 - 🔒 **Zero Token Copying**: Each profile owns its dedicated `CODEX_HOME` (`~/.codex-<profile>/auth.json`). Normal launches let Codex refresh credentials in place without copying them between profiles.
 - 🔄 **Unified Sessions & History**: Session transcripts, conversation rollouts, and search indices are seamlessly shared via `~/.codex`, allowing any profile to view and resume sessions created by another.
 - 📊 **Real-Time Rate Limits Dashboard**: Inspect 5-hour and weekly window usage percentages, live reset countdowns, and available free reset credits across all accounts in a terminal view with visual progress bars.
 - ⚡ **Sub-Second Quota Caching**: Caches rate limit metrics with a 60-second TTL (`~/.codex/.quota-cache.json`) for instant (<50ms) status and dashboard queries without RPC overhead. Use `--refresh` to force fresh checks.
-- ⚡ **Smart Quota Rotation (`next` / `auto`)**: Selects the profile with the most remaining quota, or the shortest time until reset when all profiles are rate-limited.
+- ⚡ **Smart Quota Rotation (`next` / `auto`)**: Selects the profile with the most remaining quota, or the shortest time until reset when all profiles are rate-limited. An unknown quota is never assumed to be a full one.
 - 🤖 **Smart Profile Recommendation**: Automatically identifies which profile currently has the most available quota so you can switch before hitting rate limits.
 - 🛡️ **Enterprise Domain Guards (`--expect-domain`)**: Restricts profiles to specific email domains (e.g. `example.com`), preventing accidental logins into personal accounts on corporate profiles.
 - 🧼 **Ambient Credential Scrubbing**: Clears overriding environment variables (`OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, workload-identity variables) so launches always honor the selected profile.
@@ -121,7 +144,7 @@ When shared session state is first enabled, existing profile session files and S
 - For duplicate primary keys, records with the newer timestamp are preferred.
 - Conflicting updates halt migration safely for manual review.
 - Pre-migration snapshots and original files are preserved under `~/.codex/.codex-switch-legacy-state/`.
-- Requires Python 3 once for migration; normal day-to-day launches do not require Python.
+- Requires Python 3 once for migration. The menu, `continue`, `resume` and the quota commands also use Python 3.9 or later; plain switching and launching do not.
 
 ---
 
@@ -135,21 +158,20 @@ Install the native Codex CLI, then extract the [latest codex-switch release](htt
 ```sh
 ./install.sh
 ```
-*(Installs to `~/.local/bin/codex-switch` by default)*
+*(Installs `codex-switch` and `claude-switch` to `~/.local/bin`, then offers to set up PATH, Tab completion and Claude quota tracking. It shows each edit and asks before making it.)*
 
 **Windows (PowerShell):**
 ```powershell
 .\install.ps1
 ```
-*(Installs to `%LOCALAPPDATA%\Programs\codex-switch\bin` and updates user `PATH`)*
+*(Installs `codex-switch` to `%LOCALAPPDATA%\Programs\codex-switch\bin`, and asks before changing your user `PATH` and PowerShell profile)*
 
-### 2. Set Up Your Profiles
+### 2. Sign In
 
-Authenticate each ChatGPT account once:
+Run `codex-switch`, choose **Sign in**, and give each ChatGPT account a name. Or name them directly:
 ```sh
 codex-switch login personal
 codex-switch login work
-codex-switch login client
 ```
 
 For remote or headless machines, pass the `--device-auth` flag:
@@ -157,75 +179,99 @@ For remote or headless machines, pass the `--device-auth` flag:
 codex-switch login work --device-auth
 ```
 
-### 3. Switch and Run
+### 3. Switch, Run, and Carry On
 
 ```sh
-# Select the active profile
-codex-switch work
-
-# Run Codex directly through the active profile
-codex-switch run -- exec "summarize project architecture"
+codex-switch             # The menu
+codex-switch work        # Select an account directly
+codex-switch continue    # Hit a limit? Same conversation, best account
 ```
 
 ## Claude Code companion
 
-`claude-switch` manages Claude Code subscription logins and local conversations
-on macOS and Linux. It requires Python 3.9 or later and the native `claude` CLI.
-The POSIX installer can install the companion on its own.
+`claude-switch` manages isolated Claude Code profiles (Claude subscriptions,
+Anthropic Console API billing, or API/third-party profiles) and shared local
+conversations on macOS and Linux. It requires Python 3.9 or later and the native
+`claude` CLI. `./install.sh` installs it next to `codex-switch`; add `--claude`
+to install only the companion.
+
+Plain `claude` stays completely untouched so Claude Code's normal setup routine,
+`/login`, and API workflows behave natively. Invoke `claude-switch` explicitly
+whenever you want to switch or launch a managed profile:
 
 ```sh
-./install.sh --claude
-eval "$(claude-switch shell-init)"   # add to ~/.zshrc or ~/.bashrc so `claude` uses the active profile
-claude-switch add default --default
+claude-switch                        # menu: switch, resume, sign in, check quota
+claude-switch continue               # after a limit: best account, same conversation
+claude-switch add default --default  # or choose "Use my current Claude login" in the menu
 claude-switch login work --email you@example.com
+claude-switch login api --console    # Anthropic Console (API usage billing)
+claude-switch add byok --api         # preserves ANTHROPIC_API_KEY / Bedrock / Vertex / Foundry env vars
 claude-switch default                # or: claude-switch switch default / use default
 claude-switch dashboard              # or: claude-switch home
-claude-switch next                   # smart quota rotation (or: claude-switch auto)
-claude --model opus
+claude-switch next                   # smart quota rotation across subscription profiles
+claude-switch run work -- --model opus  # the active account stays selected
 ```
 
 `claude-switch` mirrors the `codex-switch` workflow for Claude Code:
-- `add default --default` registers `~/.claude` and shares its `settings.json`, `skills/`, `commands/`, `agents/`, `CLAUDE.md`, `projects/`, and `history.jsonl` with managed profiles while keeping credentials and `.claude.json` strictly isolated per profile.
-- `login <profile> [--email <address>] [--expect-domain <domain>]` (or `auth <profile>`) signs in through the browser. It signs the profile back out if the resulting account fails the configured email or domain check. A successful login selects the profile and reports duplicate accounts.
-- `claude-switch <profile>` (or `switch` / `use`) selects a profile. With `eval "$(claude-switch shell-init)"` in your shell config, ordinary `claude` commands use that profile.
-- `dashboard` / `home` (`--watch`, `--json`, `status --dashboard`) renders the visual quota and readiness dashboard; `next` / `auto` rotates to the profile with the highest remaining quota (or earliest reset time).
-- `list` shows each profile's active marker, account email, subscription tier, and configuration directory. `remove` unregisters a non-active profile and preserves local configuration and conversations.
+- `add default --default` registers `~/.claude` and shares its `settings.json`, `skills/`, `commands/`, `agents/`, `CLAUDE.md`, `projects/`, and `history.jsonl` with managed profiles while keeping credentials and `.claude.json` strictly isolated per profile. Pass `--api` on `add` to preserve `ANTHROPIC_API_KEY` and third-party provider environment variables for that profile.
+- `login <profile> [--claudeai | --console] [--email <address>] [--expect-domain <domain>]` (or `auth <profile>`) signs in through Claude Code's native login flow. Use `--console` for Anthropic Console API billing, or launch a signed-out profile with `claude-switch run <profile>` to go through Claude Code's interactive setup wizard. If `--email`, `--expect-domain`, or explicit `--claudeai` checks fail, the profile is signed back out. A cancelled login changes nothing: the active account, saved logins and quota samples stay as they were.
+- `claude-switch continue [<id>] [--fork] [--cwd <folder>] [--all]` reopens this folder's last conversation on the account with the most quota left and selects that account. It reads the limit from the conversation itself, so it works even if no quota was recorded. API-billed profiles are never chosen for you.
+- `claude-switch run [<profile>] [--] [args...]` launches Claude Code under a profile, without changing the active one and without blocking signed-out onboarding, `auth login` / `auth logout`, Console/API auth, or `--bare` mode. Ambient API environment variables stay scrubbed on subscription profiles unless the profile was added with `--api`, `--bare` is passed, or `CLAUDE_SWITCH_ALLOW_API_ENV=1` is set.
+- `claude-switch <profile>` (or `switch` / `use`) selects the active profile. Optional shell wrapping (`eval "$(claude-switch shell-init)"`) is available if you want ordinary `claude` commands to route through the active profile, though keeping `claude` unwrapped is recommended.
+- `dashboard` / `home` (`--watch`, `--json`, `status --dashboard`) renders the visual quota and readiness dashboard (marking API/Console profiles as `API`); `next` / `auto` rotates across subscription profiles with the highest remaining quota (or earliest reset time). An account whose quota is unknown comes after every account with known quota left.
+- `list` shows each profile's active marker, account/auth summary, and configuration directory. `remove` unregisters a non-active profile and preserves local configuration and conversations.
 [Claude Code authentication](https://code.claude.com/docs/en/authentication#credential-management)
 
 ### Search and resume local conversations
 
 ```sh
-claude-switch resume second --search "thesis" --list
+claude-switch resume                                # this folder's conversations first
+claude-switch resume --last                         # the newest one of this folder
+claude-switch resume --last --all                   # the newest one of any folder
 claude-switch resume second --search "thesis"
+claude-switch resume second <session-id> --fork --cwd ~/new/place
 claude-switch resume second --last -- --model sonnet
-claude-switch resume second --last --fork
 ```
 
-The picker searches titles, project directories, profiles, and session IDs.
-It lists sessions even when their source profiles are signed out. `--json`
-provides scriptable results. With redirected input or output, the default
-action lists matches. `--last` selects the newest match.
+Type in the picker to search titles, project directories, profiles, and session
+IDs. It lists sessions even when their source profiles are signed out. `--json`
+provides scriptable results, newest first. With redirected input or output, the
+default action lists matches.
 
 Close the original session before continuing it with the same ID. The selected
 subscription receives its conversation context, and Claude appends new turns
 to the original transcript. Use `--fork` to work in parallel with a new session
-ID. If a project moved, pass its new location with `--cwd <directory>`.
+ID; if the conversation is still open in another window, `claude-switch` offers
+that. If a project moved, choose its new location when asked, or pass it with
+`--cwd <directory>`.
 [Claude Code session management](https://code.claude.com/docs/en/sessions)
+
+A conversation that started under another account opens like any other. In our
+check, Claude Code 2.1.353 went on with it under the new account without a
+question. It has a safeguard of its own for this, so if it does ask which account
+to use, choose the current one; in scripts, pass its `--allow-account-switch`
+option after `--`.
 
 ### Track usage
 
-Run `claude-switch usage-config <profile>` to generate a `statusLine` setting.
-Add that property to the profile's `settings.json` while keeping its other
-settings. The generated command records usage for the profile that launched
-each session, so one shared status line serves all profiles. It forwards the
-original input and display to any existing user status line. If your display
-is defined in a project settings file, use `--chain '<command>'` and install
-the generated setting at that scope.
+The installer offers to turn on quota tracking. You can also do it later under
+**Check quota** in the menu, or with `claude-switch usage-config --install`. It
+asks before it edits each settings file (`--yes` skips the question) and sets
+`statusLine` to a command that records usage for the profile that launched each
+session, so one shared status line serves all profiles. An existing status line
+keeps its input and display, and without one, plain `claude` sessions show
+nothing new. To undo it, restore the command after `--chain=`, or delete the
+`statusLine` entry if there is none.
+
+`claude-switch usage-config <profile>` prints the same setting without changing
+anything. If your display is defined in a project settings file, use
+`--chain '<command>'` and install the generated setting at that scope.
 
 `claude-switch dashboard` shows the last recorded five-hour and weekly limits,
-including observation age and reset time. Samples come from responses in
-sessions launched through `claude-switch run` or `resume`. Missing or expired
-windows show as unknown. Run `/usage` inside Claude Code to check the current
+including observation age and reset time. Samples come from sessions launched
+through `claude-switch`, from limits found by `continue`, and from the usage that
+Claude Code itself last saved for the same account. Missing or expired windows
+show as unknown. Run `/usage` inside Claude Code to check the current
 subscription on demand. [Claude Code status-line data](https://code.claude.com/docs/en/statusline)
 
 The companion stores its registry and snapshots under
@@ -237,6 +283,20 @@ The companion stores its registry and snapshots under
 
 ## 💻 Usage Guide
 
+### The Menu
+
+Run `codex-switch` on its own. Move with the arrow keys, choose with Enter and go back with Esc. The account list opens at once and fills in live quota when Codex has reported it. After a switch or a sign-in, it offers to open Codex or resume a conversation.
+
+Menus and questions only appear in a terminal. With redirected input or output, every command behaves as in a script: it never asks, and prints an error with a hint instead. Without cursor control (`TERM=dumb`), menus use numbers. `NO_COLOR` turns off colors.
+
+### After Hitting a Limit
+
+```sh
+codex-switch continue
+```
+
+This checks the live quota of every account, selects the one with the most left, and reopens the last conversation of the current folder there. If every account is at its limit, it shows when each one resets and lets you decide. Add a conversation ID to continue another one, `--all` to take the newest from any folder, `--fork` to continue in a copy, `--cwd <folder>` to run elsewhere, and `-- <arguments>` for Codex itself, such as `codex-switch continue -- "carry on"`. If the conversation is still open in another window, Codex itself offers to retry or to fork it.
+
 ### Profile Switching & Execution
 
 Switch active profiles with a single argument:
@@ -245,7 +305,7 @@ codex-switch personal
 codex-switch work
 ```
 
-Run commands under a specific profile, also selecting it as active:
+Use another profile for one launch. The active profile stays selected:
 ```sh
 codex-switch run personal exec "review pull request #42"
 ```
@@ -258,26 +318,32 @@ codex-switch status        # Verifies login status of the active profile
 codex-switch status work   # Verifies login status of a specific profile
 ```
 
+### Resuming Conversations
+
 Search and resume saved local conversations from every profile:
 
 ```sh
-codex-switch resume                         # Shared picker, using the active profile
-codex-switch resume work --search "roadmap"  # Find another profile's conversation
+codex-switch resume                         # Picker: this folder's conversations first
+codex-switch resume --last                  # The newest one of this folder
+codex-switch resume --last --all            # The newest one of any folder
+codex-switch resume <id>                    # A specific one, in its own folder
+codex-switch resume <id> --fork             # In a copy with a new ID
+codex-switch resume <id> --cwd ../elsewhere # In another folder
+codex-switch resume work --search "roadmap" # Under another profile, narrowed down
 codex-switch resume work --search "roadmap" --list
-codex-switch resume work --json             # Read-only, scriptable shared list
-codex-switch resume work --last             # Most recently updated shared conversation
+codex-switch resume work --json             # Read-only, scriptable, newest first
 ```
 
-The picker includes all project folders and profiles. Enter a result number to
-resume it, `/text` to search titles and project paths, `n`/`p` to change pages,
-or `q` to cancel. Searching, listing and cancelling preserve the active profile;
-selecting a conversation runs it under the chosen profile. Noninteractive
+The picker includes all project folders and profiles. Type to search titles,
+project paths and IDs. Conversations open in their own folder, so Codex does not
+have to ask for it. Resuming never changes the active profile. Noninteractive
 invocations print the matching list without starting Codex unless `--last` or
-an explicit conversation UUID is supplied. Native resume options can follow
-`--`, for example `codex-switch resume work --search roadmap -- --model <model>`.
+an explicit conversation ID is supplied. Native resume options can follow
+`--`, for example `codex-switch resume work --search roadmap -- --model <model>`
+(in PowerShell, quote it: `'--'`).
 
 With shell integration enabled, `codex resume`, `codex resume --all` and
-`codex resume --last` also use this shared picker or shared latest selection.
+`codex resume --last` also use this shared picker or this folder's latest one.
 Explicit UUIDs continue to use Codex's native resume command:
 
 ```sh
@@ -304,6 +370,20 @@ the selected profile's process. These settings apply to local saved history;
 cloud conversations and account-specific remote resources retain their service
 access requirements.
 
+### Fixes on the Spot
+
+In a terminal, a command that cannot run offers the fix and then carries on:
+
+| Problem | Offer |
+| :--- | :--- |
+| The account is signed out, or its login has expired | Sign in now, then run the command. The active profile only changes if the command was a switch. |
+| A mistyped account or command | The closest name, the other accounts, or a sign-in under the new name. |
+| `switch` or `login` without a name | The accounts to choose from. |
+| The conversation's project folder is gone, or `--cwd` names a folder that does not exist | A folder with the same name, the current folder, or one that you type (with Tab completion). |
+| No account is active | Choose one. |
+
+Cancelling a login leaves everything as it was, including the previous login of that profile. Pressing Esc reports the original error.
+
 ### Transparent Shell Integration
 
 For the most fluid workflow, add shell integration so ordinary `codex` commands automatically route through your active profile.
@@ -315,7 +395,7 @@ eval "$(codex-switch shell-init)"
 
 **Fish (`~/.config/fish/config.fish`):**
 ```fish
-codex-switch shell-init | source
+codex-switch shell-init fish | source
 ```
 
 **PowerShell (`$PROFILE`):**
@@ -445,7 +525,8 @@ codex-switch next
 codex-switch auto
 ```
 
-- **Quota-Driven Switching**: Automatically switches to whichever profile currently has the highest remaining quota.
+- **Quota-Driven Switching**: Automatically switches to whichever profile currently has the highest remaining quota. The limit that is closest to running out counts, so a full 5-hour window does not hide an empty weekly one.
+- **Unknown Is Not Full**: A profile whose quota is unknown is only chosen when no profile with known quota is left, and the output says that it is unknown.
 - **Rate Limit Fallback**: If **all** profiles are rate-limited, it automatically selects whichever profile resets earliest (`resets_at`).
 - **Idempotent**: Informs you if the active profile is already the best available without performing an unnecessary switch.
 - **Scriptable**: Accepts `--json` for prompt integrations (tmux, Starship) and automated retry wrappers:
@@ -468,9 +549,11 @@ codex-switch login work --expect-domain mycompany.com
 
 On Windows, the domain guard is validated on every `switch`, `run`, and `status`. If the profile's token claims point to a different email domain, the operation stops immediately.
 
-### Atomic Staged Logins (Windows)
+### Staged Logins
 
-On Windows, `login` authenticates inside an isolated temporary staging home protected with strict NTFS ACLs (inheritance removed, owner full control). Staged credentials are validated against the expected domain and published atomically to the profile home only after authentication succeeds. If login fails or is cancelled, existing credentials remain untouched.
+`codex login` revokes and deletes the saved login before a new one succeeds. `codex-switch login` therefore signs in inside a temporary private home and moves the new credentials into the profile only after authentication succeeds. If login fails or is cancelled, the existing credentials, the active profile and the list of profiles stay as they were.
+
+On Windows, the staging home is protected with strict NTFS ACLs (inheritance removed, owner full control), and staged credentials are validated against the expected domain before they are published.
 
 ### Ambient Variable Scrubbing
 
@@ -505,13 +588,15 @@ If Codex exits with a failure code, `codex-switch` launches a diagnostic query b
 
 | Command | Description |
 | :--- | :--- |
+| `codex-switch` | Opens the menu: switch, resume, continue, sign in, check quota. |
 | `codex-switch <profile>` | Selects `<profile>` as the active Codex profile. |
+| `codex-switch continue [<id>] [--fork] [--cwd <folder>] [--all] [-- args...]` | After a limit: selects the best profile and reopens this folder's last conversation. |
 | `codex-switch switch <profile>` | Explicit alias to select `<profile>`. |
 | `codex-switch next` | Automatically switches to the profile with the highest quota (or shortest reset time). |
 | `codex-switch auto` | Alias for `next`. |
-| `codex-switch run [<profile>] [--] [args...]` | Runs Codex under `<profile>` (or active profile if omitted); an explicit profile also selects it as active. |
-| `codex-switch resume [<profile>] [--search <text>] [--list \| --json \| --last]` | Searches local conversations across profiles and resumes the selection under the chosen profile. |
-| `codex-switch login <profile> [args...]` | Authenticates `<profile>` via browser login flow. Automatically creates profile if missing. |
+| `codex-switch run [<profile>] [--] [args...]` | Runs Codex under `<profile>` (or the active profile if omitted). Never changes the active profile. |
+| `codex-switch resume [<profile>] [<id>] [--search <text>] [--list \| --json \| --last] [--all] [--fork] [--cwd <folder>] [-- args...]` | Resumes a conversation from any profile under the chosen one. This folder's come first, and `--last` stays in this folder unless `--all` is given. |
+| `codex-switch login <profile> [args...]` | Authenticates `<profile>` via browser login flow and selects it. Automatically creates profile if missing. |
 | `codex-switch auth <profile> [args...]` | Alias for `login`. |
 | `codex-switch logout <profile>` | Signs out `<profile>` by invoking Codex logout. |
 | `codex-switch dashboard [flags] [<profile>]` | Displays rate limits, 5h & weekly window usage, and profile recommendations. |
@@ -522,7 +607,7 @@ If Codex exits with a failure code, `codex-switch` launches a diagnostic query b
 | `codex-switch current` | Prints the active profile name. |
 | `codex-switch add <profile>` | Creates a profile directory and shared links without copying credentials. |
 | `codex-switch remove <profile>` | Safely deletes managed profile links and credentials (refuses active profile). |
-| `codex-switch shell-init` | Emits shell wrapper code for transparent `codex` execution. |
+| `codex-switch shell-init [fish]` | Emits shell wrapper code for transparent `codex` execution. |
 | `codex-switch --help` | Displays usage summary. |
 
 ### Environment Variables
@@ -531,7 +616,7 @@ If Codex exits with a failure code, `codex-switch` launches a diagnostic query b
 | :--- | :--- |
 | `CODEX_SWITCH_INSTALL_DIR` | Custom installation directory for `install.sh` or `install.ps1`. |
 | `CODEX_SWITCH_CODEX_BIN` | Custom Codex binary path (defaults to `codex` on `PATH`). |
-| `CODEX_SWITCH_PYTHON` | Python 3 executable path used for migration, diagnostics, and dashboard. |
+| `CODEX_SWITCH_PYTHON` | Python 3 executable path used for menus, conversations, quota, migration and diagnostics. |
 | `CODEX_SWITCH_DISABLE_HOOKS` | Set to `1` on Windows to suppress console hook windows (`run --with-hooks` overrides). |
 
 ---
@@ -547,15 +632,22 @@ cd codex-switch
 ./install.sh
 ```
 
-By default, binaries are placed in `~/.local/bin`. Ensure `~/.local/bin` is in your `PATH`:
-```sh
-export PATH="$HOME/.local/bin:$PATH"
-```
+This installs both commands to `~/.local/bin`. In a terminal, it then offers to:
 
-To install to a custom directory (e.g. `/usr/local/bin`):
+1. add `~/.local/bin` to your `PATH` and load Tab completion, in `~/.zshrc`, your bash profile or a fish `conf.d` file;
+2. let plain `codex` use the active account (plain `claude` always stays as it is);
+3. turn on [Claude quota tracking](#track-usage) in `~/.claude/settings.json`.
+
+It shows the exact lines first, and leaves a file alone if you say no. Run it again at any time to upgrade; what is already set up is not added twice.
+
 ```sh
+./install.sh --codex      # only codex-switch
+./install.sh --claude     # only claude-switch
+./install.sh --yes        # make the offered edits without asking
 CODEX_SWITCH_INSTALL_DIR=/usr/local/bin ./install.sh
 ```
+
+Outside a terminal, it installs the files, edits nothing and prints what is left to do.
 
 ### Windows
 
@@ -566,13 +658,13 @@ cd codex-switch
 .\install.ps1
 ```
 
-The installer copies launcher scripts to `%LOCALAPPDATA%\Programs\codex-switch\bin` and automatically appends it to your user `PATH`. Restart your terminal after installing.
+The installer copies launcher scripts to `%LOCALAPPDATA%\Programs\codex-switch\bin`. In a terminal, it asks before it appends that folder to your user `PATH` and before it adds Tab completion and `codex` routing to your PowerShell profile. Use `-Yes` to accept both, or `-NoPathUpdate` to leave `PATH` alone. Without a terminal, it only updates `PATH`. Restart your terminal after installing. `claude-switch` needs macOS, Linux or WSL.
 
 ---
 
 ## Compatibility
 
-The real-binary test verifies shared discovery, resume, and history loading for legacy and paginated conversations on Codex CLI **0.179.0**. It uses three synthetic profiles and checks that their credential files and conversation creator metadata stay intact. The dashboard and authentication diagnostics use synthetic app-server responses in the test suite. [Codex CLI 0.179.0 release](https://github.com/openai/codex/releases/tag/rust-v0.179.0)
+The real-binary test verifies shared discovery, resume, and history loading for legacy and paginated conversations on Codex CLI **0.179.0**. A second one drives Codex and Claude Code **2.1.353** in a terminal, with synthetic accounts, through `continue`, `resume`, `--fork`, `--cwd`, the menu and logins that do not finish. It uses three synthetic profiles and checks that their credential files and conversation creator metadata stay intact. The dashboard and authentication diagnostics use synthetic app-server responses in the test suite. [Codex CLI 0.179.0 release](https://github.com/openai/codex/releases/tag/rust-v0.179.0)
 
 Dashboard queries wait for initialization and account refresh before reading quota. They clear ambient authentication variables, use bounded timeouts, and exclude incomplete checks from automatic rotation. The dashboard handles multi-bucket limits, nullable window durations, and backend spend controls. It discards cached results when the profile signs out or its credential file becomes unsafe. [Codex authentication](https://learn.chatgpt.com/docs/auth) · [App-server protocol](https://learn.chatgpt.com/docs/app-server)
 
@@ -584,23 +676,26 @@ Keep profile directories outside the checkout, including any custom `CLAUDE_SWIT
 
 ## 🧪 Testing
 
-Comprehensive test suites cover POSIX shell scripts, PowerShell scripts, SQLite migration safety, and rate limits formatting:
+Comprehensive test suites cover POSIX shell scripts, PowerShell scripts, SQLite migration safety, and rate limits formatting. The flow and installer suites drive the real commands in a pseudo-terminal, with synthetic accounts and stand-ins for Codex and Claude Code:
 
 ### POSIX Test Suite (macOS / Linux):
 ```sh
-./tests/codex-switch.test.sh
-python3 ./tests/migration.test.py
-python3 ./tests/diagnostics.test.py
-python3 ./tests/dashboard.test.py
-python3 ./tests/resume.test.py
+./tests/codex-switch.test.sh          # Launcher; also runs the migration, diagnostics, dashboard, resume and menu suites
 python3 ./tests/claude-switch.test.py
+python3 ./tests/flows.test.py         # Menus, continue, resume, fixes and account rules for both commands
+python3 ./tests/install.test.py       # Set SWITCH_TEST_FISH to include fish if it is not on PATH
 ```
 
-Optional compatibility check against an installed Codex binary (POSIX):
+Optional checks against the installed programs (POSIX). They use throwaway homes and synthetic logins, and never reach the network, the Keychain or a browser:
 
 ```sh
-CODEX_SWITCH_TEST_CODEX_BIN=/absolute/path/to/codex python3 tests/codex-compatibility.test.py
+export CODEX_SWITCH_TEST_CODEX_BIN=/absolute/path/to/codex
+export CLAUDE_SWITCH_TEST_CLAUDE_BIN=/absolute/path/to/claude
+python3 tests/codex-compatibility.test.py
+python3 tests/real-programs.test.py
 ```
+
+`python3 tests/record-transcripts.py --real` records [docs/terminal-transcripts.md](docs/terminal-transcripts.md) again. Without `--real`, it leaves out the section with the installed programs.
 
 ### Windows Test Suite:
 ```powershell
@@ -608,6 +703,7 @@ CODEX_SWITCH_TEST_CODEX_BIN=/absolute/path/to/codex python3 tests/codex-compatib
 python .\tests\migration.test.py
 python .\tests\dashboard.test.py
 python .\tests\resume.test.py
+python .\tests\menu.test.py
 ```
 
 ---

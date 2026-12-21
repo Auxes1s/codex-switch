@@ -23,7 +23,7 @@ DATABASES = (
     "agent_message_board_1.sqlite",
 )
 RESERVED_PROFILES = {
-    "add", "auth", "auto", "current", "dashboard", "help", "home", "list", "login", "logout", "next", "remove",
+    "add", "auth", "auto", "continue", "current", "dashboard", "help", "home", "list", "login", "logout", "next", "remove",
     "resume", "run", "shell-init", "status", "switch",
 }
 SKIP_TABLES = {"_sqlx_migrations", "sqlite_sequence", "backfill_state",

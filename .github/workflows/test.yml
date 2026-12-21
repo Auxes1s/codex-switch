@@ -21,11 +21,17 @@ jobs:
         run: ./tests/codex-switch.test.sh
       - name: Run Claude Code companion tests
         run: python3 ./tests/claude-switch.test.py
+      - name: Run both commands in a terminal
+        run: python3 ./tests/flows.test.py
+      - name: Run installer tests
+        run: python3 ./tests/install.test.py
       - name: Verify Codex CLI 0.179.0 compatibility
         if: matrix.os == 'ubuntu-latest'
         run: |
           npm install --prefix "$RUNNER_TEMP/codex-cli" --ignore-scripts --no-audit --no-fund @openai/codex@0.179.0
-          CODEX_SWITCH_TEST_CODEX_BIN="$RUNNER_TEMP/codex-cli/node_modules/.bin/codex" python3 ./tests/codex-compatibility.test.py
+          export CODEX_SWITCH_TEST_CODEX_BIN="$RUNNER_TEMP/codex-cli/node_modules/.bin/codex"
+          python3 ./tests/codex-compatibility.test.py
+          python3 ./tests/real-programs.test.py
 
   windows:
     runs-on: windows-latest
@@ -48,6 +54,9 @@ jobs:
       - name: Run shared conversation tests
         shell: pwsh
         run: python ./tests/resume.test.py
+      - name: Run menu and account tests
+        shell: pwsh
+        run: python ./tests/menu.test.py
       - name: Verify user PATH installation
         shell: powershell
         run: |

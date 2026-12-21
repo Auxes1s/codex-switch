@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 _spec = importlib.util.spec_from_file_location("dashboard", HERE / "codex-switch-dashboard.py")
 dashboard = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(dashboard)
+ui = dashboard.load_helper("switch-ui.py")
 
 
 def clean_text(value):
@@ -86,7 +87,7 @@ def list_conversations(active_home, profile, codex_bin, timeout=20):
                 conversations[thread_id] = {
                     "id": thread_id,
                     "name": clean_text(thread.get("name") or thread.get("preview") or "Untitled conversation")[:200],
-                    "cwd": clean_text(thread.get("cwd")),
+                    "cwd": str(thread.get("cwd") or ""),  # Kept exact, because conversations are run there.
                     "updated_at": thread.get("updatedAt"),
                 }
             cursor = result.get("nextCursor")
@@ -112,45 +113,55 @@ def search_conversations(conversations, query):
                                            for word in words)]
 
 
-def render(conversations, offset=0, page_size=20):
-    for number, thread in enumerate(conversations[offset:offset + page_size], offset + 1):
-        try:
-            stamp = datetime.fromtimestamp(thread["updated_at"]).strftime("%Y-%m-%d %H:%M")
-        except (TypeError, ValueError, OverflowError, OSError):
-            stamp = "Unknown date"
-        print(f"{number:>3}. {thread['name'][:120]}")
-        print(f"     {stamp}  {thread['cwd']}")
-        print(f"     {thread['id']}")
+def render(conversations):
+    here, elsewhere = ui.split_by_folder(conversations)
+    number = 0
+    for heading, group in (("This folder", here), ("Other folders", elsewhere)):
+        if group:
+            print(heading)
+        for thread in group:
+            number += 1
+            try:
+                stamp = datetime.fromtimestamp(thread["updated_at"]).strftime("%Y-%m-%d %H:%M")
+            except (TypeError, ValueError, OverflowError, OSError):
+                stamp = "Unknown date"
+            print(f"{number:>3}. {thread['name'][:120]}")
+            print(f"     {stamp}  {clean_text(thread['cwd'])}")
+            print(f"     {thread['id']}")
 
 
-def pick_conversation(conversations, query=""):
-    offset = 0
-    while True:
-        matches = search_conversations(conversations, query)
-        label = "match" if len(matches) == 1 else "matches"
-        print(f"\nShared local conversations — {len(matches)} {label} across all profiles")
-        render(matches, offset)
-        print("Enter a number to resume, /text to search, n/p for pages, or q to cancel.")
-        try:
-            answer = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            return None
-        if answer.lower() == "q":
-            return None
-        if answer.startswith("/"):
-            query, offset = answer[1:], 0
-        elif answer.lower() == "n" and offset + 20 < len(matches):
-            offset += 20
-        elif answer.lower() == "p":
-            offset = max(0, offset - 20)
-        elif answer.isdecimal() and 1 <= int(answer) <= len(matches):
-            return matches[int(answer) - 1]["id"]
+def pick_conversation(conversations, query="", title="Resume a conversation", note=""):
+    chosen = ui.pick_conversation(title, conversations, lambda thread: thread["name"], query, note)
+    return chosen and chosen["id"]
 
 
-def launch_resume(active_home, profile, codex_bin, thread_id, native_args):
-    # Re-enter the launcher by explicit ID, which bypasses the picker. This
-    # preserves domain guards, hooks, environment scrubbing and native output.
+def wanted_conversation(args, conversations, title):
+    """The conversation that the arguments ask for, or None when cancelled."""
+    known = {thread["id"]: thread for thread in conversations}
+    if args.thread_id:
+        # Codex can also open threads that it does not list, such as archived ones.
+        return known.get(args.thread_id) or {"id": args.thread_id, "name": args.thread_id, "cwd": None}
+    note = ""
+    if args.last:
+        found, problem = ui.newest(search_conversations(conversations, args.search), args.all)
+        if found:
+            return found
+        if not (ui.interactive() and conversations):
+            raise ValueError(problem)
+        note = problem[0].upper() + problem[1:].split(". ")[0]
+    return known.get(pick_conversation(conversations, args.search, title, note))
+
+
+def conversation_folder(args, thread, conversations):
+    """Where to run a conversation. Returns (folder, cancelled)."""
+    if not (args.cwd or thread["cwd"]):
+        return None, False  # Codex knows the folder of a thread that it does not list.
+    folder = ui.conversation_folder(args.cwd, thread["cwd"], [known["cwd"] for known in conversations])
+    return folder, folder is None
+
+
+def launcher(active_home, codex_bin):
+    """The command that runs codex-switch itself, and the environment for it."""
     env = os.environ.copy()
     env["CODEX_HOME"] = str(active_home)
     env["CODEX_SWITCH_CODEX_BIN"] = codex_bin
@@ -163,66 +174,105 @@ def launch_resume(active_home, profile, codex_bin, thread_id, native_args):
     else:
         env["HOME"] = str(active_home.parent)
         command = [str(HERE / "codex-switch")]
-    return subprocess.call(command + ["run", profile, "resume", thread_id] + native_args, env=env)
+    return command, env
+
+
+def launch_resume(active_home, profile, codex_bin, thread_id, native_args, fork=False, folder=None):
+    # Re-enter the launcher by explicit ID, which bypasses the picker. This
+    # preserves domain guards, hooks, environment scrubbing and native output.
+    command, env = launcher(active_home, codex_bin)
+    command += ["run", profile, "fork" if fork else "resume", thread_id]
+    if folder:
+        # Without this, Codex asks which folder to use whenever the conversation
+        # last ran in another one, even if it is started in the folder it lists.
+        command += ["-C", folder]
+    return ui.run_program(command + native_args, env=env, cwd=folder)
+
+
+def parse_arguments(argv, command="resume"):
+    """Parse `resume` or `continue` options. Returns them and the arguments for Codex."""
+    argv, native_args = list(argv), []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, native_args = argv[:split], argv[split + 1:]
+    resuming = command == "resume"
+    parser = argparse.ArgumentParser(
+        prog=f"codex-switch {command}", usage=None if resuming else "%(prog)s [ID] [--fork] [--cwd FOLDER] [--all]",
+        description="Find and resume local conversations from every Codex profile" if resuming else
+        "After a limit: move to the best account and reopen this folder's last conversation")
+    parser.add_argument("--active-home", required=True, type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--profile", required=resuming, help=argparse.SUPPRESS)
+    parser.add_argument("--codex-bin", required=True, help=argparse.SUPPRESS)
+    parser.add_argument("thread_id", nargs="?", metavar="ID", help="Conversation ID, if already known")
+    if resuming:
+        parser.add_argument("--search", default="", help="Search titles, project folders and IDs")
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--list", action="store_true", help="List matches, this folder's first, without resuming")
+        mode.add_argument("--json", action="store_true", help="Print matches as JSON, newest first, without resuming")
+        mode.add_argument("--last", action="store_true", help="Resume this folder's newest match")
+    else:
+        parser.set_defaults(search="", list=False, json=False, last=True)
+    parser.add_argument("--all", action="store_true", help="Take the newest conversation from any folder")
+    parser.add_argument("--fork", action="store_true", help="Continue in a copy with a new ID")
+    parser.add_argument("--cwd", metavar="FOLDER", help="Run in this folder instead of the conversation's own")
+    parser.add_argument("--timeout", type=float, default=20, help="Lookup timeout in seconds")
+    args = parser.parse_args(argv)
+    if args.profile is not None and not dashboard.valid_profile_name(args.profile):
+        parser.error("invalid profile name")
+    if args.timeout <= 0:
+        parser.error("--timeout must be positive")
+    if args.thread_id:
+        if resuming and (args.list or args.json or args.last or args.search):
+            parser.error("a conversation ID cannot be combined with lookup options")
+        try:
+            args.thread_id = str(uuid.UUID(args.thread_id))
+        except ValueError:
+            parser.error("expected a conversation ID, such as 01a1d6f2-6db7-76b0-a8dc-0c68fdbea1bf")
+    return args, native_args
+
+
+def find_conversations(args):
+    with ui.waiting("Looking for conversations…"):
+        try:
+            return list_conversations(args.active_home, args.profile, args.codex_bin, args.timeout)
+        except RuntimeError:
+            if args.thread_id:
+                return []  # An explicit ID works without the list.
+            raise
+
+
+def resume(args, native_args):
+    """Resume a conversation. Returns its exit status, or None when cancelled."""
+    conversations = find_conversations(args)
+    matches = search_conversations(conversations, args.search)
+    if args.json:
+        printable = [dict(thread, cwd=clean_text(thread["cwd"])) for thread in matches]
+        print(json.dumps({"profile": args.profile, "conversations": printable}, indent=2))
+        return 0
+    if args.list or not (args.last or args.thread_id or ui.interactive()):
+        render(matches)
+        if not matches:
+            print("No matching shared local conversations.")
+        return 0
+    thread = wanted_conversation(args, conversations, f"Resume a conversation as {args.profile}")
+    folder, cancelled = conversation_folder(args, thread, conversations) if thread else (None, True)
+    if cancelled:
+        return None
+    return launch_resume(args.active_home, args.profile, args.codex_bin, thread["id"], native_args,
+                         fork=args.fork, folder=folder)
 
 
 def main(argv=None):
     if os.name == "nt" and hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
-    argv = list(sys.argv[1:] if argv is None else argv)
-    native_args = []
-    if "--" in argv:
-        split = argv.index("--")
-        argv, native_args = argv[:split], argv[split + 1:]
-    parser = argparse.ArgumentParser(prog="codex-switch resume", description="Find and resume local conversations from every Codex profile")
-    parser.add_argument("--active-home", required=True, type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("--profile", required=True, help=argparse.SUPPRESS)
-    parser.add_argument("--codex-bin", required=True, help=argparse.SUPPRESS)
-    parser.add_argument("thread_id", nargs="?", help="Conversation UUID, if already known")
-    parser.add_argument("--search", default="", help="Search titles, project folders and UUIDs")
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--list", action="store_true", help="List matches without resuming")
-    mode.add_argument("--json", action="store_true", help="Print matches as JSON without resuming")
-    mode.add_argument("--last", action="store_true", help="Resume the most recently updated match")
-    parser.add_argument("--all", action="store_true", help="All project folders are already included by default")
-    parser.add_argument("--timeout", type=float, default=20, help="Lookup timeout in seconds")
-    args = parser.parse_args(argv)
-    if not dashboard.valid_profile_name(args.profile):
-        parser.error("invalid profile name")
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
-    if args.thread_id:
-        if args.list or args.json or args.last or args.search:
-            parser.error("a conversation UUID cannot be combined with lookup options")
-        try:
-            thread_id = str(uuid.UUID(args.thread_id))
-        except ValueError:
-            parser.error("expected a conversation UUID")
-    else:
-        conversations = list_conversations(args.active_home, args.profile, args.codex_bin, args.timeout)
-        matches = search_conversations(conversations, args.search)
-        if args.json:
-            print(json.dumps({"profile": args.profile, "conversations": matches}, indent=2))
-            return 0
-        if args.list or (not args.last and not (sys.stdin.isatty() and sys.stdout.isatty())):
-            render(matches, page_size=len(matches))
-            if not matches:
-                print("No matching shared local conversations.")
-            return 0
-        if args.last:
-            if not matches:
-                raise ValueError("No matching shared local conversations")
-            thread_id = matches[0]["id"]
-        else:
-            thread_id = pick_conversation(conversations, args.search)
-            if thread_id is None:
-                return 0
-    return launch_resume(args.active_home, args.profile, args.codex_bin, thread_id, native_args)
+    return resume(*parse_arguments(sys.argv[1:] if argv is None else argv)) or 0
 
 
 if __name__ == "__main__":
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
     except (ValueError, RuntimeError) as error:
         print("codex-switch: " + str(error), file=sys.stderr)
         sys.exit(1)

@@ -37,21 +37,57 @@ directory = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
 directory.mkdir(parents=True, exist_ok=True)
 profile = os.environ["CLAUDE_SWITCH_PROFILE"]
 with open(os.environ["CLAUDE_SWITCH_TEST_EVENTS"], "a") as out:
-    print(json.dumps({"args": args, "config": str(directory), "profile": profile, "cwd": os.getcwd(),
-                      "overrides": any(os.environ.get(key) for key in
-                                       ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_VERTEX"))}), file=out)
+    print(json.dumps({
+        "args": args,
+        "config": str(directory),
+        "profile": profile,
+        "cwd": os.getcwd(),
+        "generation": os.environ.get("CLAUDE_SWITCH_GENERATION"),
+        "api_key": os.environ.get("ANTHROPIC_API_KEY"),
+        "overrides": any(os.environ.get(key) for key in
+                         ("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_VERTEX")),
+    }), file=out)
 account = directory / "test-account.json"
 if args[:2] == ["auth", "login"]:
-    assert "--claudeai" in args
     chosen_email = (os.environ.get("CLAUDE_SWITCH_TEST_LOGIN_EMAIL")
-                    or (args[args.index("--email") + 1] if "--email" in args else profile + "@example.test"))
-    account.write_text(json.dumps({"authMethod": "claude.ai", "email": chosen_email, "subscriptionType": "max"}))
+                    or (args[args.index("--email") + 1] if "--email" in args else None))
+    if "--console" in args:
+        payload = {"authMethod": "api_key", "apiProvider": "firstParty"}
+        if chosen_email:
+            payload["email"] = chosen_email
+    else:
+        method = os.environ.get("CLAUDE_SWITCH_TEST_LOGIN_METHOD") or "claude.ai"
+        payload = {"authMethod": method, "apiProvider": "firstParty"}
+        if method == "claude.ai":
+            payload["email"] = chosen_email or (profile + "@example.test")
+            payload["subscriptionType"] = "max"
+        elif chosen_email:
+            payload["email"] = chosen_email
+    account.write_text(json.dumps(payload))
 elif args[:2] == ["auth", "logout"]:
     account.unlink(missing_ok=True)
 elif "auth" in args:
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        print(json.dumps({
+            "loggedIn": True,
+            "authMethod": "api_key",
+            "apiProvider": "firstParty",
+            "apiKeySource": "ANTHROPIC_API_KEY",
+            "configDirectory": str(directory),
+        }))
+        sys.exit(0)
+    if os.environ.get("CLAUDE_CODE_USE_BEDROCK"):
+        print(json.dumps({
+            "loggedIn": True,
+            "authMethod": "third_party",
+            "apiProvider": "bedrock",
+            "configDirectory": str(directory),
+        }))
+        sys.exit(0)
     identity = json.loads(account.read_text()) if account.is_file() else {"authMethod": "none"}
     provider = "api_key" if any("test-provider-override" in arg for arg in args) else identity["authMethod"]
-    print(json.dumps(dict(identity, configDirectory=str(directory), apiProvider="firstParty",
+    print(json.dumps(dict(identity, configDirectory=str(directory),
+                          apiProvider=identity.get("apiProvider", "firstParty"),
                           loggedIn=account.is_file(), authMethod=provider)))
     sys.exit(0 if account.is_file() else 1)
 elif os.environ.get("CLAUDE_SWITCH_TEST_EXIT"):
@@ -76,9 +112,9 @@ class ClaudeSwitchTests(unittest.TestCase):
                         CLAUDE_CONFIG_DIR=str(self.root / "unrelated"), ANTHROPIC_API_KEY="ambient-key",
                         CLAUDE_CODE_OAUTH_TOKEN="ambient-token", CLAUDE_CODE_USE_VERTEX="1")
 
-    def call(self, *args, capture_exit=0, env=None, command=SWITCH, input_text=None):
+    def call(self, *args, capture_exit=0, env=None, command=SWITCH, input_text=None, cwd=None):
         result = subprocess.run([str(command), *args], env=self.env if env is None else env,
-                                cwd=self.root, capture_output=True, input=input_text, text=True, timeout=10)
+                                cwd=cwd or self.root, capture_output=True, input=input_text, text=True, timeout=10)
         self.assertEqual(result.returncode, capture_exit, result.stdout + result.stderr)
         return result
 
@@ -121,9 +157,10 @@ class ClaudeSwitchTests(unittest.TestCase):
         self.call("run", "--", "default profile")
         self.assertEqual(self.call("current").stdout.strip(), "personal")
         self.assertTrue(all(not row["overrides"] for row in self.requests()))
-        self.assertEqual(self.requests()[0]["args"], ["auth", "login", "--claudeai", "--email", "example@example.test"])
-        self.assertEqual(self.requests()[-3]["args"], ["--model", "sonnet", "prompt with spaces"])
-        self.assertEqual(self.requests()[-3]["config"], str(self.profile_directory("second")))
+        self.assertEqual(self.requests()[0]["args"], ["auth", "login", "--email", "example@example.test"])
+        self.assertEqual(self.requests()[-2]["args"], ["--model", "sonnet", "prompt with spaces"])
+        self.assertEqual(self.requests()[-2]["config"], str(self.profile_directory("second")))
+        self.assertEqual(self.requests()[-1]["args"], ["default profile"])
         self.assertEqual(self.requests()[-1]["config"], str(self.profile_directory("personal")))
         status = json.loads(self.call("status", "second", "--json").stdout)
         self.assertEqual(status["email"], "second@example.test")
@@ -142,14 +179,84 @@ class ClaudeSwitchTests(unittest.TestCase):
         self.assertIn("linked", refused.stderr)
         self.assertFalse(self.events.exists())
 
-    def test_guards_signed_out_and_overridden_subscription_launches(self):
+    def test_allows_normal_setup_native_auth_console_bare_and_api_profiles(self):
+        # Signed-out profiles can be selected and launched so Claude's normal setup routine runs.
         self.call("add", "work")
-        refused = self.call("run", "work", capture_exit=1)
-        self.assertIn("signed out", refused.stderr)
-        self.call("login", "work")
-        refused = self.call("run", "work", "--", "--settings=test-provider-override", capture_exit=1)
-        self.assertIn("api_key", refused.stderr)
-        self.assertEqual(self.requests()[-1]["args"], ["--settings=test-provider-override", "auth", "status", "--json"])
+        switched = self.call("use", "work")
+        self.assertIn("signed out", switched.stderr)
+        self.call("run", "work")
+        self.assertEqual(self.requests()[-1]["args"], [])
+        self.assertFalse(self.requests()[-1]["overrides"])
+
+        # Native `auth login` and `auth logout` pass through and rotate generation.
+        gen_before = self.registry()["profiles"]["work"]["generation"]
+        self.call("run", "work", "--", "auth", "login", "--console")
+        self.assertEqual(self.requests()[-1]["args"], ["auth", "login", "--console"])
+        gen_after = self.registry()["profiles"]["work"]["generation"]
+        self.assertNotEqual(gen_before, gen_after)
+        self.call("run", "work", "--", "--settings=test-provider-override")
+        self.assertEqual(self.requests()[-1]["args"], ["--settings=test-provider-override"])
+        self.call("run", "work", "--", "auth", "logout")
+        self.assertEqual(self.requests()[-1]["args"], ["auth", "logout"])
+
+        # `--console` login keeps Console/API auth without logging it back out.
+        console = self.call("login", "console-api", "--console")
+        self.assertIn("Signed in and selected console-api", console.stdout)
+        status = json.loads(self.call("status", "console-api", "--json").stdout)
+        self.assertTrue(status["loggedIn"])
+        self.assertEqual(status["authMethod"], "api_key")
+        self.call("use", "console-api")
+        self.call("run", "console-api", "--", "--model", "sonnet")
+        self.assertEqual(self.requests()[-1]["args"], ["--model", "sonnet"])
+
+        # Explicit `--claudeai` still rejects non-subscription auth and rolls back.
+        bad_sub_env = dict(self.env, CLAUDE_SWITCH_TEST_LOGIN_METHOD="api_key")
+        rejected = self.call("login", "sub-only", "--claudeai", env=bad_sub_env, capture_exit=1)
+        self.assertIn("api_key", rejected.stderr)
+
+        # `--bare` and `CLAUDE_SWITCH_ALLOW_API_ENV=1` preserve API env vars on demand.
+        self.call("login", "sub", "--claudeai")
+        self.call("run", "sub", "--", "--bare", "-p", "hi")
+        self.assertEqual(self.requests()[-1]["args"], ["--bare", "-p", "hi"])
+        self.assertEqual(self.requests()[-1]["api_key"], "ambient-key")
+        self.call("run", "sub", "--", "-p", "normal")
+        self.assertIsNone(self.requests()[-1]["api_key"])
+        self.call("run", "sub", "--", "-p", "opt-in",
+                  env=dict(self.env, CLAUDE_SWITCH_ALLOW_API_ENV="1"))
+        self.assertEqual(self.requests()[-1]["api_key"], "ambient-key")
+
+        # Dedicated `--api` profiles preserve API env vars across run, status, list, and dashboard.
+        self.call("add", "byok", "--api")
+        self.assertEqual(self.registry()["profiles"]["byok"]["auth_mode"], "api")
+        self.call("run", "byok", "--", "-p", "hello")
+        self.assertTrue(self.requests()[-1]["overrides"])
+        self.assertEqual(self.requests()[-1]["api_key"], "ambient-key")
+        byok_status = json.loads(self.call("status", "byok", "--json").stdout)
+        self.assertEqual(byok_status["authMethod"], "api_key")
+        self.assertEqual(byok_status["apiKeySource"], "ANTHROPIC_API_KEY")
+        listing = self.call("list").stdout
+        self.assertIn("byok\tapi_key (ANTHROPIC_API_KEY)", listing)
+        self.assertIn("console-api\tapi_key", listing)
+        dash_rows = {row["profile"]: row for row in json.loads(self.call("dashboard", "--json").stdout)}
+        self.assertEqual(dash_rows["byok"]["readiness"], "api")
+        self.assertEqual(dash_rows["byok"]["badge_text"], "API")
+        self.assertEqual(dash_rows["console-api"]["readiness"], "api")
+        dash_text = self.call("dashboard", "--no-color").stdout
+        self.assertIn("[API]", dash_text)
+        # Auto-rotation sticks to subscription profiles and never rotates into API billing.
+        rot = json.loads(self.call("next", "--json").stdout)
+        self.assertEqual(rot["active_profile"], "sub")
+
+    def test_domain_guard_still_enforced_on_locked_profiles(self):
+        self.call("login", "corp", "--email", "user@corp.example", "--expect-domain", "corp.example")
+        account = self.profile_directory("corp") / "test-account.json"
+        account.write_text(json.dumps({"authMethod": "claude.ai", "email": "other@gmail.com", "subscriptionType": "pro"}))
+        refused_run = self.call("run", "corp", capture_exit=1)
+        self.assertIn("locked to @corp.example", refused_run.stderr)
+        refused_use = self.call("use", "corp", capture_exit=1)
+        self.assertIn("locked to @corp.example", refused_use.stderr)
+        # Native logout still bypasses the guard so the user can recover.
+        self.call("run", "corp", "--", "auth", "logout")
 
     def test_running_while_a_login_is_changing_is_refused(self):
         self.call("login", "work")
@@ -173,7 +280,7 @@ class ClaudeSwitchTests(unittest.TestCase):
         self.assertNotIn("\x1b", found[0]["title"])
         self.assertIn("Thesis", self.call("resume", "second", "--search", "Thesis").stdout)
         self.assertEqual(self.events.read_bytes(), events)
-        self.call("resume", "second", "--search", known, "--last", "--", "--model", "sonnet")
+        self.call("resume", "second", "--search", known, "--last", "--", "--model", "sonnet", cwd=self.project)
         self.assertEqual(self.requests()[-1]["args"], ["--resume", str(path), "--model", "sonnet"])
         self.assertEqual(self.requests()[-1]["cwd"], str(self.project))
         self.assertEqual(self.requests()[-1]["profile"], "second")
@@ -197,17 +304,17 @@ class ClaudeSwitchTests(unittest.TestCase):
         locks.mkdir()
         with (locks / session_id).open("wb") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
-            blocked = self.call("resume", "second", "--last", capture_exit=1)
+            blocked = self.call("resume", "second", "--last", capture_exit=1, cwd=self.project)
             self.assertIn("already open", blocked.stderr)
-            self.call("resume", "second", "--last", "--fork")
+            self.call("resume", "second", "--last", "--fork", cwd=self.project)
         self.assertEqual(self.requests()[-1]["args"], ["--resume", str(transcript), "--fork-session"])
 
     def test_missing_project_requires_an_explicit_replacement_directory(self):
         self.call("login", "second")
         _, path = self.transcript("second", "Moved conversation", directory=self.root / "old project")
-        result = self.call("resume", "second", "--last", capture_exit=1)
+        result = self.call("resume", "second", "--last", "--all", capture_exit=1)
         self.assertIn("--cwd", result.stderr)
-        self.call("resume", "second", "--last", "--cwd", str(self.project))
+        self.call("resume", "second", "--last", "--all", "--cwd", str(self.project))
         self.assertEqual(self.requests()[-1]["args"], ["--resume", str(path)])
         self.assertEqual(self.requests()[-1]["cwd"], str(self.project))
 
@@ -240,9 +347,12 @@ class ClaudeSwitchTests(unittest.TestCase):
 
     def test_posix_installer_includes_the_companion(self):
         target = self.root / "install bin"
-        self.call("--claude", command=REPO / "install.sh", env=dict(self.env, CODEX_SWITCH_INSTALL_DIR=str(target)))
+        installed = self.call("--claude", command=REPO / "install.sh",
+                              env=dict(self.env, CODEX_SWITCH_INSTALL_DIR=str(target)))
         self.assertTrue(os.access(target / "claude-switch", os.X_OK))
         self.assertIn("resume", self.call("--help", command=target / "claude-switch").stdout)
+        self.assertIn("Keep plain `claude` native", installed.stdout)
+        self.assertIn("Optional:", installed.stdout)
 
     def test_shorthand_switching_shell_init_and_unseparated_run_flags(self):
         self.call("login", "personal")

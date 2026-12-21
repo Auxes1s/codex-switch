@@ -6,6 +6,7 @@ import base64
 import concurrent.futures
 from datetime import datetime
 import glob
+import importlib.util
 import json
 import os
 import re
@@ -19,10 +20,21 @@ import tempfile
 import time
 
 RESERVED_COMMANDS = {
-    "add", "auth", "auto", "current", "dashboard", "help", "home",
+    "add", "auth", "auto", "continue", "current", "dashboard", "help", "home",
     "list", "login", "logout", "next", "remove", "resume", "run", "shell-init",
     "status", "switch",
 }
+UNKNOWN_QUOTA = "quota unknown"
+NEEDS_LOGIN = 3  # Exit status of --diagnose when signing in would help.
+
+
+def load_helper(filename):
+    """Import another helper from this folder; their names are not module names."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), filename)
+    spec = importlib.util.spec_from_file_location(filename.rpartition(".")[0].replace("-", "_"), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def valid_profile_name(name):
@@ -42,6 +54,15 @@ def get_active_profile(home_dir):
         except OSError:
             pass
     return None
+
+
+def list_profiles(home_dir):
+    names = []
+    for directory in sorted(glob.glob(os.path.join(glob.escape(home_dir), ".codex-*"))):
+        name = os.path.basename(directory)[len(".codex-"):]
+        if os.path.isdir(directory) and not os.path.islink(directory) and valid_profile_name(name):
+            names.append(name)
+    return names
 
 
 def format_window_label(minutes):
@@ -601,6 +622,23 @@ def get_effective_reset_epoch(profile_dict):
         return min(epochs) if epochs else float("inf")
 
 
+def quota_left(profile):
+    """Percent left on the tightest known limit, or None when no limit is known."""
+    return min((window["remaining_percent"] for window in (profile["primary"], profile["secondary"])
+                if window and window["remaining_percent"] is not None), default=None)
+
+
+def quota_rank(profile):
+    """Sort accounts that can be used, best first.
+
+    The limit closest to running out decides. An unknown quota is never assumed
+    to be a full one, so those accounts come after every known quota.
+    """
+    left = quota_left(profile)
+    tier = 2 if left is None else 1 if profile["readiness"] == "high_usage" else 0
+    return tier, -(left or 0), not profile["is_active"], profile["name"]
+
+
 def fetch_all_profiles_dashboard(home_dir, codex_bin, timeout=12, no_cache=False, cache_ttl=60,
                                 refresh_auth=False, profile=None):
     now_epoch = time.time()
@@ -608,14 +646,7 @@ def fetch_all_profiles_dashboard(home_dir, codex_bin, timeout=12, no_cache=False
     cache_path = os.path.join(home_dir, ".codex", ".quota-cache.json")
     cached_profiles = load_quota_cache(cache_path)
 
-    profile_dirs = glob.glob(os.path.join(home_dir, ".codex-*"))
-    profile_names = []
-    for pdir in sorted(profile_dirs):
-        if not os.path.isdir(pdir) or os.path.islink(pdir):
-            continue
-        pname = os.path.basename(pdir)[len(".codex-"):]
-        if valid_profile_name(pname) and (profile is None or pname == profile):
-            profile_names.append(pname)
+    profile_names = [pname for pname in list_profiles(home_dir) if profile is None or pname == profile]
 
     results_raw = {}
     needed = []
@@ -688,25 +719,11 @@ def fetch_all_profiles_dashboard(home_dir, codex_bin, timeout=12, no_cache=False
     best_detail = None
 
     if candidates:
-        candidates.sort(
-            key=lambda x: (
-                0 if x["primary"] is not None else 1,
-                -(x["primary"]["remaining_percent"]) if x["primary"] else 0,
-                -(x["secondary"]["remaining_percent"]) if x["secondary"] else 0,
-                0 if x["is_active"] else 1,
-            )
-        )
-        best = candidates[0]
+        best = min(candidates, key=quota_rank)
         best_profile = best["name"]
         best_reason = "quota"
-        pri = best.get("primary")
-        sec = best.get("secondary")
-        if pri and pri.get("remaining_percent") is not None:
-            best_detail = f"{pri['remaining_percent']}% quota left"
-        elif sec and sec.get("remaining_percent") is not None:
-            best_detail = f"{sec['remaining_percent']}% quota left"
-        else:
-            best_detail = "quota available"
+        left = quota_left(best)
+        best_detail = UNKNOWN_QUOTA if left is None else f"{left}% quota left"
     else:
         # Fallback when all accounts are rate-limited: shortest time until reset
         limited_candidates = [
@@ -790,7 +807,9 @@ def render_terminal(data, use_color=True, focus_profile=None):
     )
     if summ.get("recommended"):
         rec = summ.get("recommended")
-        if rec == active:
+        if summ.get("recommended_detail") == UNKNOWN_QUOTA:
+            lines.append(f"  {c_bold}Recommended    :{c_reset} None yet: quota is unknown for every account that is ready")
+        elif rec == active:
             if summ.get("recommended_reason") == "reset_time":
                 detail = summ.get("recommended_detail", "resets earliest")
                 lines.append(f"  {c_bold}Recommended    :{c_reset} Active profile {c_green}{c_bold}{rec}{c_reset} resets earliest ({detail})")
@@ -843,6 +862,9 @@ def render_terminal(data, use_color=True, focus_profile=None):
                 resets_str = f"Resets {sec['resets_in']}" + (f" ({sec['resets_time']})" if sec["resets_time"] else "")
                 lines.append(f"  {sec['name']:11} : {bar} ({sec['used_percent']}% used) • {resets_str}")
 
+            if not p["primary"] and not p["secondary"] and p["readiness"] == "ready":
+                lines.append(f"  Quota       : {c_dim}unknown; Codex did not report it{c_reset}")
+
             if p["reset_credits"] > 0:
                 lines.append(f"  Credits     : {c_yellow}{c_bold}✨ {p['reset_credits']} free rate limit reset(s) available{c_reset}")
 
@@ -871,13 +893,14 @@ def has_saved_credentials():
 
 
 def diagnose(codex, profile, timeout=6):
+    """Explain an authentication failure. Returns whether signing in would help."""
     home = os.environ.get("CODEX_HOME")
     auth_lock = None
     try:
         if home:
             protect_profile_auth(home)
             auth_lock = acquire_auth_check_lock(home)
-        _diagnose(codex, profile, timeout)
+        return _diagnose(codex, profile, timeout)
     finally:
         if auth_lock:
             auth_lock.close()
@@ -893,6 +916,7 @@ def _diagnose(codex, profile, timeout):
     drain_until = [float('inf')]
     lines = process_lines(process, timeout, drain_until)
     auth_failed = False
+    signed_out = False
     reason = None
     fallback_reason = None
     code = None
@@ -932,8 +956,9 @@ def _diagnose(codex, profile, timeout):
                 auth_failed = "401" in message and "unauthorized" in message
                 result = response.get("result")
                 if (not auth_failed and isinstance(result, dict) and result.get("account") is None
-                        and result.get("requiresOpenaiAuth") and has_saved_credentials()):
-                    auth_failed = True
+                        and result.get("requiresOpenaiAuth")):
+                    auth_failed = has_saved_credentials()
+                    signed_out = not auth_failed
                 if not auth_failed:
                     break
                 send({"id": 3, "method": "account/read", "params": {"refreshToken": True}})
@@ -958,6 +983,7 @@ def _diagnose(codex, profile, timeout):
             elif fallback_reason in safe_reasons:
                 print(f"codex-switch: Codex reports: {fallback_reason}", file=sys.stderr)
             print(f"codex-switch: Sign in again: codex-switch login {profile}", file=sys.stderr)
+        return auth_failed or signed_out
     finally:
         lines.close()
         stop_process(process)
@@ -1051,6 +1077,8 @@ def handle_auto_rotate(data, home_dir, codex_bin, as_json=False):
         else:
             if reason == "reset_time":
                 print(f"codex-switch: all profiles are rate-limited; already on '{active_profile}' ({detail})")
+            elif detail == UNKNOWN_QUOTA:
+                print(f"codex-switch: staying on '{active_profile}'; quota is unknown for every account that is ready")
             else:
                 print(f"codex-switch: already on best profile '{active_profile}' ({detail})")
         sys.exit(0)
@@ -1118,10 +1146,17 @@ def main():
 
     if args.diagnose:
         try:
-            diagnose(args.diagnose[0], args.diagnose[1])
+            return NEEDS_LOGIN if diagnose(args.diagnose[0], args.diagnose[1]) else 0
         except (OSError, ValueError, TypeError):
-            pass
-        return
+            return 0
+
+    if args.profile and not args.json and args.profile not in list_profiles(args.home_dir):
+        menu = load_helper("codex-switch-menu.py")
+        if menu.ui.interactive():
+            tool = menu.CodexTool(os.path.join(args.home_dir, ".codex"), args.codex_bin)
+            unknown, args.profile = args.profile, menu.ui.fix_unknown(tool, args.profile)
+            if not args.profile:
+                parser.exit(1, f"codex-switch: profile does not exist: {unknown}\n")
 
     if args.watch:
         run_watch_loop(args.home_dir, args.codex_bin, interval=args.interval, focus_profile=args.profile)

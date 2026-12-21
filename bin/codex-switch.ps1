@@ -1,17 +1,21 @@
-[CmdletBinding()]
-param([Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]] $CommandArguments)
+# There is deliberately no param block: PowerShell would then keep "--" and
+# flags such as -d or -c for itself instead of passing them on.
+$CommandArguments = @($args | ForEach-Object { [string] $_ })
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 function Write-Usage {
 @'
-Usage: codex-switch <profile>
+Usage: codex-switch                      (menu: switch, resume, sign in, quota)
+       codex-switch <profile>
        codex-switch switch <profile>
+       codex-switch continue [<id>] [--fork] [--cwd <folder>] [--all]
        codex-switch next
        codex-switch auto
        codex-switch run [<profile>] [codex arguments...]
-       codex-switch resume [<profile>] [--search <text>] [--list | --json | --last]
+       codex-switch resume [<profile>] [<id>] [--search <text>] [--list | --json | --last]
+                           [--all] [--fork] [--cwd <folder>] ['--' codex arguments...]
        codex-switch add <profile>
        codex-switch login <profile> [codex login arguments...]
        codex-switch login <profile> --expect-domain <domain> [codex login arguments...]
@@ -33,7 +37,7 @@ function Enable-CodexInCurrentPowerShell {
     # resolve `codex` to the npm shim. A direct .ps1 switch can repair that
     # process immediately without changing another running Codex session.
     $launcher = (Join-Path $PSScriptRoot 'codex-switch.ps1').Replace("'", "''")
-    Set-Item -Path Function:\global:codex -Value ([scriptblock]::Create("& '$launcher' run @args"))
+    Set-Item -Path Function:\global:codex -Value ([scriptblock]::Create("& '$launcher' run '--' @args"))
 }
 
 function Stop-WithError([string] $Message, [int] $ExitCode = 1) {
@@ -43,7 +47,58 @@ function Stop-WithError([string] $Message, [int] $ExitCode = 1) {
 
 function Test-ValidProfileName([AllowNull()][AllowEmptyString()][string] $Name) {
     if ([string]::IsNullOrEmpty($Name) -or $Name -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or $Name.EndsWith('.')) { return $false }
-    return @('add','auth','auto','current','dashboard','help','home','list','login','logout','next','remove','resume','run','shell-init','status','switch') -notcontains $Name.ToLowerInvariant()
+    return @('add','auth','auto','continue','current','dashboard','help','home','list','login','logout','next','remove','resume','run','shell-init','status','switch') -notcontains $Name.ToLowerInvariant()
+}
+
+function Get-Python([string] $Purpose) {
+    if ($env:CODEX_SWITCH_PYTHON) { return $env:CODEX_SWITCH_PYTHON }
+    foreach ($found in @(Get-Command python3, python -All -CommandType Application -ErrorAction SilentlyContinue)) {
+        if ($found.Source -match '[\\/]WindowsApps[\\/]') {
+            # This is Python from the Microsoft Store, or only a placeholder that advertises it.
+            try { & $found.Source -c 'pass' 2>$null | Out-Null; if ($LASTEXITCODE -ne 0) { continue } } catch { continue }
+        }
+        return $found.Source
+    }
+    if ($Purpose) { Stop-WithError "Python 3 is required for $Purpose" }
+    return $null
+}
+
+function Get-CodexBinary { if ($env:CODEX_SWITCH_CODEX_BIN) { return $env:CODEX_SWITCH_CODEX_BIN }; return 'codex' }
+
+function Test-Interactive {
+    # Prompts are for people: never in scripts, pipes or CI logs.
+    return -not [Console]::IsInputRedirected -and -not [Console]::IsOutputRedirected
+}
+
+function Get-SelectedProfile {
+    if ([IO.File]::Exists($script:ActiveMarker)) { return Read-FirstLine $script:ActiveMarker }
+    return $null
+}
+
+# Run the shared menu helper in this console. It exits with 199 when there is
+# nothing to fix or the fix was declined, and then the caller reports the problem.
+function Invoke-MenuHelper([string[]] $HelperArguments) {
+    $helper = if ($env:CODEX_SWITCH_MENU_HELPER) { $env:CODEX_SWITCH_MENU_HELPER } else { Join-Path $PSScriptRoot 'codex-switch-menu.py' }
+    $script:HelperExitCode = 199
+    $python = Get-Python
+    if (-not $python -or -not [IO.File]::Exists($helper)) { return }
+    $before = Get-SelectedProfile
+    & $python $helper $script:ActiveHome (Get-CodexBinary) @HelperArguments
+    $script:HelperExitCode = $LASTEXITCODE
+    if ((Get-SelectedProfile) -cne $before) { Enable-CodexInCurrentPowerShell }
+}
+
+# In a terminal, offer the fix for a problem and run the corrected command in
+# place of this one. Returns when nobody can answer or no fix was chosen.
+function Invoke-Fix([string] $Problem, [string] $Subject, [string[]] $Command) {
+    if (-not (Test-Interactive)) { return }
+    Invoke-MenuHelper (@('fix', $Problem, $Subject) + $Command)
+    if ($script:HelperExitCode -ne 199) { exit $script:HelperExitCode }
+}
+
+# What a mistyped name probably meant, such as " Did you mean work?"
+function Get-Suggestion([string[]] $SuggestArguments) {
+    try { return [string] (Invoke-MenuHelper (@('suggest') + $SuggestArguments) 2>$null | Select-Object -First 1) } catch { return '' }
 }
 
 function Assert-ProfileName([string] $Name) {
@@ -60,8 +115,25 @@ function Read-FirstLine([string] $Path) {
     finally { $reader.Dispose() }
 }
 
-function Assert-Auth([string] $Path, [string] $Profile) {
-    if (-not (Test-UsableAuth $Path)) { Stop-WithError "profile is not signed in: $Profile (run: codex-switch login $Profile)" }
+function Assert-Auth([string] $Path, [string] $Profile, [string[]] $Command) {
+    if (Test-UsableAuth $Path) { return }
+    if ($Command) { Invoke-Fix 'signed-out' $Profile $Command }
+    Stop-WithError "profile is not signed in: $Profile (run: codex-switch login $Profile)"
+}
+
+function Assert-ProfileExists([string] $ProfileHome, [string] $Profile, [string[]] $Command) {
+    if ([IO.Directory]::Exists($ProfileHome)) { return }
+    Invoke-Fix 'unknown' $Profile $Command
+    $hint = if ($Command.Count -eq 1) { Get-Suggestion @($Profile, 'commands') } else { Get-Suggestion @($Profile) }
+    Stop-WithError "profile does not exist: $Profile.$hint"
+}
+
+# Call this on its own: a captured call would keep the menu from the console.
+function Assert-ActiveProfile([int] $ExitCode, [string[]] $Command) {
+    if ($script:ActiveProfile -and [IO.Directory]::Exists("$($script:ActiveHome)-$($script:ActiveProfile)")) { return }
+    Invoke-Fix 'no-account' '-' $Command
+    if ($script:ActiveProfile) { Stop-WithError "profile does not exist: $($script:ActiveProfile)" }
+    Stop-WithError 'no active profile; select one with: codex-switch <profile>' $ExitCode
 }
 
 function Get-AuthMetadata([string] $Path) {
@@ -260,11 +332,8 @@ function Invoke-SqliteMigration {
     if (-not $needed) { return }
     $helper = if ($env:CODEX_SWITCH_MIGRATION_HELPER) { $env:CODEX_SWITCH_MIGRATION_HELPER } else { Join-Path $PSScriptRoot 'codex-switch-migrate.py' }
     if (-not [IO.File]::Exists($helper)) { Stop-WithError "could not find SQLite migration helper: $helper" }
-    if ($env:CODEX_SWITCH_PYTHON) { $python = $env:CODEX_SWITCH_PYTHON; $prefix = @() }
-    elseif (Get-Command py -ErrorAction SilentlyContinue) { $python = 'py'; $prefix = @('-3') }
-    elseif (Get-Command python3 -ErrorAction SilentlyContinue) { $python = 'python3'; $prefix = @() }
-    elseif (Get-Command python -ErrorAction SilentlyContinue) { $python = 'python'; $prefix = @() }
-    else { Stop-WithError 'Python 3 is required once to merge existing profile session metadata' }
+    if (-not $env:CODEX_SWITCH_PYTHON -and (Get-Command py -ErrorAction SilentlyContinue)) { $python = 'py'; $prefix = @('-3') }
+    else { $python = Get-Python 'merging existing profile session metadata, once'; $prefix = @() }
     & $python @prefix $helper '--active-home' $script:ActiveHome
     if ($LASTEXITCODE -ne 0) { Stop-WithError 'legacy profile session metadata could not be migrated; close running Codex sessions and retry' }
 }
@@ -365,16 +434,51 @@ function Invoke-SharedResume([string] $Profile, [string[]] $Arguments) {
     Assert-ExpectedDomain $profileHome (Join-Path $profileHome 'auth.json')
     $helper = if ($env:CODEX_SWITCH_RESUME_HELPER) { $env:CODEX_SWITCH_RESUME_HELPER } else { Join-Path $PSScriptRoot 'codex-switch-resume.py' }
     if (-not [IO.File]::Exists($helper)) { Stop-WithError "could not find shared conversation helper: $helper" }
-    $py = if ($env:CODEX_SWITCH_PYTHON) { $env:CODEX_SWITCH_PYTHON } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } elseif (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { Stop-WithError 'Python 3 is required for shared conversation search' }
-    $codexBinary = if ($env:CODEX_SWITCH_CODEX_BIN) { $env:CODEX_SWITCH_CODEX_BIN } else { 'codex' }
-    & $py $helper --active-home $script:ActiveHome --profile $Profile --codex-bin $codexBinary @Arguments
+    $python = Get-Python 'shared conversation search'
+    & $python $helper --active-home $script:ActiveHome --profile $Profile --codex-bin (Get-CodexBinary) @Arguments
     $script:LastCodexExitCode = $LASTEXITCODE
 }
 
+function Invoke-Dashboard([string[]] $Arguments) {
+    $helper = Join-Path $PSScriptRoot 'codex-switch-dashboard.py'
+    if (-not [IO.File]::Exists($helper)) { Stop-WithError "could not find dashboard helper: $helper" }
+    $python = Get-Python 'the profile dashboard and quota rotation'
+    & $python $helper --home-dir (Split-Path -Parent $script:ActiveHome) --codex-bin (Get-CodexBinary) @Arguments
+    $script:HelperExitCode = $LASTEXITCODE
+}
+
+# Suggest what can follow the given words, as "value<TAB>description" lines.
+function Write-Completions([string[]] $Words) {
+    $current = if ($Words.Count) { $Words[-1] } else { '' }
+    $names = @(Get-ProfileDirectories | ForEach-Object { $_.Name.Substring((Split-Path -Leaf $script:ActiveHome).Length + 1) + "`taccount" })
+    if ($Words.Count -le 1) {
+        @("continue`tafter a limit: move to the best account and reopen the last conversation", "resume`tsearch and resume local conversations",
+          "switch`tselect an account", "next`tselect the account with the most quota left", "dashboard`tshow the quota of every account",
+          "run`trun Codex as an account without selecting it", "login`tsign in to an account", "list`tlist accounts",
+          "current`tprint the active account", "status`tcheck an account's login", "add`tcreate an account without signing in",
+          "logout`tsign out of an account", "remove`tdelete an account from this computer") + $names
+        return
+    }
+    if ($current -notlike '-*') {
+        if ($Words.Count -eq 2 -and @('switch','run','resume','login','auth','logout','remove','status','dashboard','home') -contains $Words[0]) { $names }
+        return
+    }
+    switch ($Words[0]) {
+        'resume' {
+            "--last`tresume this folder's newest conversation"; "--search`tmatch titles, folders and IDs"; "--all`twith --last, take the newest from any folder"
+            "--fork`tcontinue in a copy with a new ID"; "--cwd`trun in another folder"; "--list`tprint matches"; "--json`tprint matches as JSON"
+        }
+        'continue' { "--fork`tcontinue in a copy with a new ID"; "--cwd`trun in another folder"; "--all`ttake the newest conversation from any folder" }
+        { $_ -in @('dashboard','home') } { "--watch`trefresh every few seconds"; "--refresh`tignore cached quota"; "--refresh-auth`trenew saved logins"; "--json`tprint JSON" }
+        { $_ -in @('next','auto') } { "--json`tprint JSON" }
+        { $_ -in @('login','auth') } { "--device-auth`tsign in from another device"; "--expect-domain`tlock the account to an email domain" }
+    }
+}
+
 function Invoke-CodexAtHome([string] $CodexHome, [string[]] $Arguments, [switch] $NoDaemon, [switch] $DisableHooks) {
-    $codex = if ($env:CODEX_SWITCH_CODEX_BIN) { $env:CODEX_SWITCH_CODEX_BIN } else { 'codex' }
+    $codex = Get-CodexBinary
     $codexCommand = Get-Command $codex -All -ErrorAction SilentlyContinue | Where-Object { $_.CommandType -in @('Application','ExternalScript') } | Select-Object -First 1
-    if (-not $codexCommand) { Stop-WithError "could not find Codex executable: $codex" }
+    if (-not $codexCommand) { Stop-WithError "could not find Codex executable: $codex (install it with: npm install -g @openai/codex)" }
     $oldHome = $env:CODEX_HOME; $oldSqliteHome = $env:CODEX_SQLITE_HOME
     $authVariables = @('OPENAI_API_KEY','CODEX_API_KEY','CODEX_ACCESS_TOKEN','OPENAI_IDENTITY_TOKEN_FILE','OPENAI_FEDERATION_RULE_ID')
     $oldAuthVariables = @{}
@@ -434,7 +538,10 @@ function Invoke-StagedLogin([string] $Profile, [string[]] $LoginArguments, [stri
         $config = Join-Path $script:ActiveHome 'config.toml'
         if ([IO.File]::Exists($config)) { Copy-FileAtomically $config (Join-Path $stageHome 'config.toml') }
         Invoke-CodexAtHome $stageHome (@('login') + $LoginArguments)
-        if ($script:LastCodexExitCode -ne 0) { throw "Codex login exited with code $($script:LastCodexExitCode)" }
+        if ($script:LastCodexExitCode -ne 0) {
+            $stillActive = if ($script:ActiveProfile) { " The active account is still $($script:ActiveProfile)." } else { '' }
+            throw "sign-in did not finish, so nothing changed.$stillActive"
+        }
         $stageAuth = Join-Path $stageHome 'auth.json'
         Assert-Auth $stageAuth $Profile
         $metadata = Get-AuthMetadata $stageAuth
@@ -453,8 +560,10 @@ function Invoke-StagedLogin([string] $Profile, [string[]] $LoginArguments, [stri
             Copy-FileAtomically $stageAuth $profileAuth
             $authPublished = $true
             if ($ExpectedDomain) { Write-ExpectedDomain $profileHome $ExpectedDomain; $domainPublished = $true }
-            Write-ActiveMarker $Profile
-            $markerPublished = $true
+            if ($env:CODEX_SWITCH_KEEP_ACTIVE -ne '1' -or -not $script:ActiveProfile) {
+                Write-ActiveMarker $Profile
+                $markerPublished = $true
+            }
         }
         catch {
             $publicationError = $_
@@ -467,7 +576,8 @@ function Invoke-StagedLogin([string] $Profile, [string[]] $LoginArguments, [stri
             throw $publicationError
         }
         $published = $true
-        [Console]::Out.WriteLine('Signed in and selected Codex profile: {0}', $Profile)
+        if ($markerPublished) { [Console]::Out.WriteLine('Signed in and selected Codex profile: {0}', $Profile) }
+        else { [Console]::Out.WriteLine('Signed in to Codex profile: {0}', $Profile) }
     }
     finally {
         $root = [IO.Path]::GetFullPath($stageRoot).TrimEnd([char[]] @('\','/')) + [IO.Path]::DirectorySeparatorChar
@@ -484,9 +594,12 @@ function Invoke-StagedLogin([string] $Profile, [string[]] $LoginArguments, [stri
 }
 
 try {
-    $arguments = @($CommandArguments)
+    $arguments = $CommandArguments
     if ($arguments.Count -eq 1 -and @('-h','--help','help') -contains $arguments[0]) { Write-Usage; exit 0 }
-    if ($arguments.Count -eq 0) { Stop-WithError 'a command or profile is required' 64 }
+    if ($arguments.Count -eq 0) {
+        if (-not (Test-Interactive)) { Stop-WithError 'a command or profile is required' 64 }
+        if (-not (Get-Python)) { Stop-WithError 'the menu needs Python 3.9 or later; without it, run: codex-switch <profile>' 64 }
+    }
     $homeInput = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
     if (-not [IO.Path]::IsPathRooted($homeInput)) { Stop-WithError 'CODEX_HOME or USERPROFILE must resolve to an absolute path' }
     $script:ActiveHome = [IO.Path]::GetFullPath($homeInput).TrimEnd([char[]] @('\','/'))
@@ -504,10 +617,11 @@ try {
         }
     }
 
-    $command = $arguments[0].ToLowerInvariant()
+    $command = if ($arguments.Count) { $arguments[0].ToLowerInvariant() } else { '__menu' }
     if ($command -eq 'switch' -and $arguments.Count -ge 2 -and @('next','auto') -contains $arguments[1].ToLowerInvariant()) {
         $command = 'next'
     }
+    if ($arguments.Count -eq 1 -and @('switch','auth','login') -contains $command) { Invoke-Fix 'no-name' '-' $arguments }
     if (@('add','logout','remove','switch') -contains $command) {
         if ($arguments.Count -ne 2) { Stop-WithError "$command requires exactly one profile" 64 }
         $profile = $arguments[1]; Assert-ProfileName $profile
@@ -516,20 +630,38 @@ try {
         $profile = $arguments[1]; Assert-ProfileName $profile
     } elseif (@('current','list','shell-init') -contains $command) {
         if ($arguments.Count -ne 1) { Stop-WithError "$command does not accept arguments" 64 }
-    } elseif (@('dashboard','home','next','auto') -contains $command) {
+    } elseif (@('dashboard','home','next','auto','run','resume','continue','__menu','__complete') -contains $command) {
     } elseif ($command -eq 'status') {
         if ($arguments.Count -gt 2) { Stop-WithError 'status accepts at most one profile' 64 }
-    } elseif ($command -notin @('run','resume')) {
-        if ($arguments.Count -ne 1) { Stop-WithError 'expected exactly one profile argument' 64 }
-        $profile = $arguments[0]; Assert-ProfileName $profile; $command = 'switch'
+    } else {
+        $profile = $arguments[0]
+        if ($arguments.Count -ne 1) {
+            if ((Test-ValidProfileName $profile) -and [IO.Directory]::Exists("$($script:ActiveHome)-$profile")) {
+                Stop-WithError "to pass arguments to Codex as $profile, use: codex-switch run $profile ..." 64
+            }
+            Invoke-Fix 'command' $profile $arguments
+            Stop-WithError "unknown command: $profile.$(Get-Suggestion @($profile, 'commands', 'only'))" 64
+        }
+        if (-not (Test-ValidProfileName $profile)) {
+            Invoke-Fix 'unknown' $profile $arguments
+            Stop-WithError "invalid profile name: $profile.$(Get-Suggestion @($profile, 'commands'))" 64
+        }
+        $command = 'switch'
     }
 
-    if (@('add','auth','login','logout','remove','resume','run','status','switch') -contains $command) { Migrate-LegacyAuth }
+    if (@('add','auth','continue','login','logout','__menu','remove','resume','run','status','switch') -contains $command) { Migrate-LegacyAuth }
     switch ($command) {
+        '__menu' { Invoke-MenuHelper @('menu'); exit $script:HelperExitCode }
+        'continue' {
+            [void] (Get-Python 'finding conversations and comparing quota')
+            Invoke-MenuHelper (@('continue') + @($arguments | Select-Object -Skip 1))
+            exit $script:HelperExitCode
+        }
+        '__complete' { Write-Completions @($arguments | Select-Object -Skip 1); break }
         'current' { if (-not $script:ActiveProfile) { Stop-WithError 'no active profile' }; $script:ActiveProfile; break }
         'shell-init' {
             $launcher = (Join-Path $PSScriptRoot 'codex-switch.ps1').Replace("'", "''")
-            "function global:codex { & '$launcher' run @args }"
+            "function global:codex { & '$launcher' run '--' @args }"
             break
         }
         'list' {
@@ -549,6 +681,11 @@ try {
         { $_ -in @('auth','login') } {
             $profileHome = "$($script:ActiveHome)-$profile"
             $loginArguments = @(if ($arguments.Count -gt 2) { $arguments | Select-Object -Skip 2 })
+            if ($loginArguments | Where-Object { $_ -in @('-h','--help','help','status') }) {
+                # These only print something, so no profile is created or selected.
+                Invoke-CodexAtHome $(if ([IO.Directory]::Exists($profileHome)) { $profileHome } else { $script:ActiveHome }) (@('login') + $loginArguments)
+                exit $script:LastCodexExitCode
+            }
             $expectedDomain = Get-ExpectedDomain $profileHome
             if ($loginArguments.Count -gt 0 -and $loginArguments[0] -eq '--expect-domain') {
                 if ($loginArguments.Count -lt 2) { Stop-WithError '--expect-domain requires a domain' 64 }
@@ -561,14 +698,14 @@ try {
         }
         'logout' {
             $profileHome = "$($script:ActiveHome)-$profile"
-            if (-not [IO.Directory]::Exists($profileHome)) { Stop-WithError "profile does not exist: $profile" }
+            Assert-ProfileExists $profileHome $profile $arguments
             Invoke-Codex $profile @('logout')
             exit $script:LastCodexExitCode
         }
         'remove' {
             $profileHome = "$($script:ActiveHome)-$profile"
-            if (-not [IO.Directory]::Exists($profileHome)) { Stop-WithError "profile does not exist: $profile" }
-            if ($script:ActiveProfile -and $profile -ieq $script:ActiveProfile) { Stop-WithError "cannot remove active profile: $profile" }
+            Assert-ProfileExists $profileHome $profile $arguments
+            if ($script:ActiveProfile -and $profile -ieq $script:ActiveProfile) { Stop-WithError "cannot remove active profile: $profile (select another one first with: codex-switch <profile>)" }
             $auth = Join-Path $profileHome 'auth.json'; if ([IO.File]::Exists($auth)) { [IO.File]::Delete($auth) }
             foreach ($name in @('config.toml','.codex-switch-config-shared-v1','.codex-switch-expected-domain','skills','plugins','packages','sessions','archived_sessions','thread-writer-locks','history.jsonl','session_index.jsonl','transcription-history.jsonl')) {
                 $path = Join-Path $profileHome $name; if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
@@ -578,72 +715,63 @@ try {
         }
         'switch' {
             $profileHome = "$($script:ActiveHome)-$profile"
-            if (-not [IO.Directory]::Exists($profileHome)) { Stop-WithError "profile does not exist: $profile" }
-            Assert-Auth (Join-Path $profileHome 'auth.json') $profile
+            Assert-ProfileExists $profileHome $profile $arguments
+            Assert-Auth (Join-Path $profileHome 'auth.json') $profile $arguments
             Assert-ExpectedDomain $profileHome (Join-Path $profileHome 'auth.json')
             [void] (Prepare-Profile $profile); Write-ActiveMarker $profile
             Enable-CodexInCurrentPowerShell
             "Selected Codex profile: $profile"; break
         }
         { $_ -in @('next','auto') } {
-            $dashboardHelper = Join-Path $PSScriptRoot 'codex-switch-dashboard.py'
-            if (-not [IO.File]::Exists($dashboardHelper)) { Stop-WithError "could not find dashboard helper: $dashboardHelper" }
-            $dashArgs = @(if ($arguments[0] -ieq 'switch') { $arguments | Select-Object -Skip 2 } else { $arguments | Select-Object -Skip 1 })
-            $py = if ($env:CODEX_SWITCH_PYTHON) { $env:CODEX_SWITCH_PYTHON } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } elseif (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { Stop-WithError 'Python 3 is required for profile auto-rotation' }
-            $codexBinary = if ($env:CODEX_SWITCH_CODEX_BIN) { $env:CODEX_SWITCH_CODEX_BIN } else { 'codex' }
-            & $py $dashboardHelper --home-dir (Split-Path -Parent $script:ActiveHome) --codex-bin $codexBinary --next @dashArgs
-            $exitCode = $LASTEXITCODE
-            if ($exitCode -eq 0) { Enable-CodexInCurrentPowerShell }
-            exit $exitCode
+            $skip = if ($arguments[0] -ieq 'switch') { 2 } else { 1 }
+            Invoke-Dashboard (@('--next') + @($arguments | Select-Object -Skip $skip))
+            if ($script:HelperExitCode -eq 0) { Enable-CodexInCurrentPowerShell }
+            exit $script:HelperExitCode
         }
         { $_ -in @('dashboard','home') } {
-            $dashboardHelper = Join-Path $PSScriptRoot 'codex-switch-dashboard.py'
-            if (-not [IO.File]::Exists($dashboardHelper)) { Stop-WithError "could not find dashboard helper: $dashboardHelper" }
-            $dashArgs = @($arguments | Select-Object -Skip 1)
-            $py = if ($env:CODEX_SWITCH_PYTHON) { $env:CODEX_SWITCH_PYTHON } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } elseif (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { Stop-WithError 'Python 3 is required for the profile dashboard' }
-            $codexBinary = if ($env:CODEX_SWITCH_CODEX_BIN) { $env:CODEX_SWITCH_CODEX_BIN } else { 'codex' }
-            & $py $dashboardHelper --home-dir (Split-Path -Parent $script:ActiveHome) --codex-bin $codexBinary @dashArgs
-            exit $LASTEXITCODE
+            Invoke-Dashboard @($arguments | Select-Object -Skip 1)
+            exit $script:HelperExitCode
         }
         'status' {
             if ($arguments.Count -ge 2 -and ($arguments[1] -in @('--dashboard', '--all', '-d', '--json'))) {
-                $dashboardHelper = Join-Path $PSScriptRoot 'codex-switch-dashboard.py'
-                if (-not [IO.File]::Exists($dashboardHelper)) { Stop-WithError "could not find dashboard helper: $dashboardHelper" }
-                $dashArgs = @($arguments | Select-Object -Skip 1)
-                $py = if ($env:CODEX_SWITCH_PYTHON) { $env:CODEX_SWITCH_PYTHON } elseif (Get-Command python3 -ErrorAction SilentlyContinue) { 'python3' } elseif (Get-Command python -ErrorAction SilentlyContinue) { 'python' } else { Stop-WithError 'Python 3 is required for the profile dashboard' }
-                $codexBinary = if ($env:CODEX_SWITCH_CODEX_BIN) { $env:CODEX_SWITCH_CODEX_BIN } else { 'codex' }
-                & $py $dashboardHelper --home-dir (Split-Path -Parent $script:ActiveHome) --codex-bin $codexBinary @dashArgs
-                exit $LASTEXITCODE
+                Invoke-Dashboard @($arguments | Select-Object -Skip 1)
+                exit $script:HelperExitCode
             }
-            $profile = if ($arguments.Count -eq 2) { $arguments[1] } else { $script:ActiveProfile }
-            if (-not $profile) { Stop-WithError 'no active profile' }
+            if ($arguments.Count -eq 2) { $profile = $arguments[1] }
+            else { Assert-ActiveProfile 1 $arguments; $profile = $script:ActiveProfile }
             Assert-ProfileName $profile
             $profileHome = "$($script:ActiveHome)-$profile"
-            Assert-Auth (Join-Path $profileHome 'auth.json') $profile
+            Assert-ProfileExists $profileHome $profile $arguments
+            Assert-Auth (Join-Path $profileHome 'auth.json') $profile $arguments
             Assert-ExpectedDomain $profileHome (Join-Path $profileHome 'auth.json')
             Invoke-Codex $profile @('login','status')
             exit $script:LastCodexExitCode
         }
         'resume' {
             $rest = @($arguments | Select-Object -Skip 1)
-            $profile = $script:ActiveProfile
-            if ($rest.Count -gt 0 -and (Test-ValidProfileName $rest[0]) -and [IO.Directory]::Exists("$($script:ActiveHome)-$($rest[0])")) {
+            $id = [Guid]::Empty
+            if ($rest.Count -gt 0 -and (Test-ValidProfileName $rest[0]) -and -not [Guid]::TryParse($rest[0], [ref] $id)) {
                 $profile = $rest[0]; $rest = @($rest | Select-Object -Skip 1)
-            }
-            if (-not $profile) { Stop-WithError 'resume requires a profile when none is active' 64 }
+                Assert-ProfileExists "$($script:ActiveHome)-$profile" $profile $arguments
+            } else { Assert-ActiveProfile 64 $arguments; $profile = $script:ActiveProfile }
+            Assert-Auth (Join-Path "$($script:ActiveHome)-$profile" 'auth.json') $profile (@('resume', $profile) + $rest)
             Invoke-SharedResume $profile $rest
             exit $script:LastCodexExitCode
         }
         'run' {
+            # An explicit profile is used for this launch only. The active one stays.
             $rest = @($arguments | Select-Object -Skip 1)
-            $explicitProfile = $false
             if ($rest.Count -gt 0 -and (Test-ValidProfileName $rest[0]) -and [IO.Directory]::Exists("$($script:ActiveHome)-$($rest[0])")) {
                 $profile = $rest[0]; $rest = @($rest | Select-Object -Skip 1)
-                $explicitProfile = $true
-            } else { $profile = $script:ActiveProfile }
-            if (-not $profile) { Stop-WithError 'run requires a profile when none is active' 64 }
+            } else {
+                # One word could be a mistyped profile, a prompt or a Codex command.
+                if ($rest.Count -gt 0 -and (Test-ValidProfileName $rest[0])) { Invoke-Fix 'prompt' $rest[0] $arguments }
+                Assert-ActiveProfile 64 $arguments
+                $profile = $script:ActiveProfile
+            }
+            if ($rest.Count -gt 0 -and $rest[0] -eq '--') { $rest = @($rest | Select-Object -Skip 1) }
             $profileHome = "$($script:ActiveHome)-$profile"
-            Assert-Auth (Join-Path $profileHome 'auth.json') $profile
+            Assert-Auth (Join-Path $profileHome 'auth.json') $profile (@('run', $profile) + $rest)
             Assert-ExpectedDomain $profileHome (Join-Path $profileHome 'auth.json')
             if ($rest.Count -gt 0 -and $rest[0] -eq '--with-hooks') {
                 $env:CODEX_SWITCH_DISABLE_HOOKS = '0'
@@ -653,7 +781,6 @@ try {
                 Invoke-SharedResume $profile @($rest | Select-Object -Skip 1)
                 exit $script:LastCodexExitCode
             }
-            if ($explicitProfile) { Write-ActiveMarker $profile }
             Invoke-Codex $profile $rest -NoDaemon -DisableHooks:($env:CODEX_SWITCH_DISABLE_HOOKS -eq '1')
             exit $script:LastCodexExitCode
         }

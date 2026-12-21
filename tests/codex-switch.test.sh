@@ -119,10 +119,16 @@ assert_arg 'do the thing' 7 'run lost a Codex argument'
 assert_text_equals 'work-refreshed' "$(sed -n '1p' "$test_home/.codex-work/auth.json")" 'Codex did not refresh the selected profile directly'
 assert_file_equals "$test_home/central-auth-original" "$test_home/.codex/auth.json" 'run changed central credentials'
 assert_file_equals "$test_home/personal-auth-original" "$test_home/.codex-personal/auth.json" 'run changed another profile'
-assert_text_equals 'work' "$(sed -n '1p' "$test_home/.codex/.codex-switch-active")" 'explicit run did not select its profile'
+assert_text_equals 'personal' "$(sed -n '1p' "$test_home/.codex/.codex-switch-active")" 'explicit run changed the active profile'
 assert_text_equals "$test_home/.codex/sessions" "$(readlink "$test_home/.codex-work/sessions")" 'work profile does not share sessions'
 grep -F 'work-session' "$test_home/.codex/session_index.jsonl" >/dev/null || fail 'work session index was not merged'
 
+capture_base="${test_root}/run-separator"
+HOME="$test_home" CODEX_SWITCH_CODEX_BIN="$codex_stub" \
+    CODEX_SWITCH_CAPTURE="$capture_base" "$command_path" run work -- review >/dev/null
+assert_arg 'review' 6 'run passed its own separator on to Codex'
+
+HOME="$test_home" "$command_path" work >/dev/null
 capture_base="${test_root}/run-active"
 HOME="$test_home" CODEX_SWITCH_CODEX_BIN="$codex_stub" \
     CODEX_SWITCH_CAPTURE="$capture_base" "$command_path" run -- review >/dev/null
@@ -310,7 +316,7 @@ HOME="$test_home" CODEX_SWITCH_CODEX_BIN="$codex_stub" CODEX_SWITCH_CAPTURE="$ca
     "$command_path" run personal resume 01a1d6f2-6db7-76b0-a8dc-0c68fdbea1bf >/dev/null
 assert_arg 'resume' 6 'explicit resume did not use the native command'
 assert_arg '01a1d6f2-6db7-76b0-a8dc-0c68fdbea1bf' 7 'explicit resume lost the conversation ID'
-assert_text_equals 'personal' "$(cat "$test_home/.codex/.codex-switch-active")" 'explicit resume did not select its profile'
+assert_text_equals "$resume_marker" "$(cat "$test_home/.codex/.codex-switch-active")" 'explicit resume changed the active profile'
 
 install_dir="${test_root}/installed/bin"
 CODEX_SWITCH_INSTALL_DIR="$install_dir" "$installer_path" >/dev/null
@@ -319,11 +325,15 @@ assert_file_equals "$repo_dir/bin/codex-switch-migrate.py" "$install_dir/codex-s
 assert_file_equals "$repo_dir/bin/codex-switch-diagnose.py" "$install_dir/codex-switch-diagnose.py" 'installer omitted the diagnostic helper'
 assert_file_equals "$repo_dir/bin/codex-switch-dashboard.py" "$install_dir/codex-switch-dashboard.py" 'installer omitted the dashboard helper'
 assert_file_equals "$repo_dir/bin/codex-switch-resume.py" "$install_dir/codex-switch-resume.py" 'installer omitted the shared resume helper'
+assert_file_equals "$repo_dir/bin/codex-switch-menu.py" "$install_dir/codex-switch-menu.py" 'installer omitted the menu helper'
+assert_file_equals "$repo_dir/bin/switch-ui.py" "$install_dir/switch-ui.py" 'installer omitted the shared menus'
+assert_file_equals "$repo_dir/bin/claude-switch" "$install_dir/claude-switch" 'installer omitted the Claude Code companion'
 [ -x "$install_dir/codex-switch" ] || fail 'installed command is not executable'
 
 python3 "$repo_dir/tests/migration.test.py"
 python3 "$repo_dir/tests/diagnostics.test.py"
 python3 "$repo_dir/tests/dashboard.test.py"
 python3 "$repo_dir/tests/resume.test.py"
+python3 "$repo_dir/tests/menu.test.py"
 
 printf '%s\n' 'ok - all codex-switch tests passed'

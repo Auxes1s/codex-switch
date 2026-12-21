@@ -6,12 +6,15 @@ script_dir=$(CDPATH= cd "$(dirname "$0")" && pwd)
 
 usage() {
     cat <<'EOF'
-Usage: codex-switch <profile>
+Usage: codex-switch                      (menu: switch, resume, sign in, quota)
+       codex-switch <profile>
        codex-switch switch <profile>
+       codex-switch continue [<id>] [--fork] [--cwd <folder>] [--all]
        codex-switch next
        codex-switch auto
        codex-switch run [<profile>] [--] [codex arguments...]
-       codex-switch resume [<profile>] [--search <text>] [--list | --json | --last]
+       codex-switch resume [<profile>] [<id>] [--search <text>] [--list | --json | --last]
+                           [--all] [--fork] [--cwd <folder>] [-- codex arguments...]
        codex-switch add <profile>
        codex-switch login <profile> [codex login arguments...]
        codex-switch auth <profile> [codex login arguments...]
@@ -22,12 +25,14 @@ Usage: codex-switch <profile>
        codex-switch remove <profile>
        codex-switch list
        codex-switch current
-       codex-switch shell-init
+       codex-switch shell-init [fish]
        codex-switch --help
 
 Manage isolated Codex authentication profiles. The one-argument form selects a
-profile. Run Codex safely with "codex-switch run", or evaluate the output of
-"codex-switch shell-init" so ordinary codex commands use the selected profile.
+profile. After hitting a limit, "codex-switch continue" moves to the best account
+and reopens the last conversation of this folder. "codex-switch run <profile>"
+uses a profile once without selecting it. Evaluate the output of "codex-switch
+shell-init" so ordinary codex commands use the selected profile.
 EOF
 }
 
@@ -38,23 +43,80 @@ fail() {
 
 valid_profile_name() {
     case $1 in
-        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*|add|auth|auto|current|dashboard|help|home|list|login|logout|next|remove|resume|run|shell-init|status|switch) return 1 ;;
+        ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*|add|auth|auto|continue|current|dashboard|help|home|list|login|logout|next|remove|resume|run|shell-init|status|switch) return 1 ;;
         *) return 0 ;;
     esac
+}
+
+find_python() {
+    if [ -n "${CODEX_SWITCH_PYTHON-}" ]; then
+        python_command=$CODEX_SWITCH_PYTHON
+    elif command -v python3 >/dev/null 2>&1; then
+        python_command=python3
+    elif command -v python >/dev/null 2>&1; then
+        python_command=python
+    else
+        return 1
+    fi
+}
+
+# Prompts are for people: never in scripts, pipes or CI logs.
+interactive() {
+    [ -t 0 ] && [ -t 1 ]
+}
+
+run_menu_helper() {
+    find_python && [ -f "$menu_helper" ] || return 199
+    "$python_command" "$menu_helper" "$active_home" "${CODEX_SWITCH_CODEX_BIN-codex}" "$@"
+}
+
+# In a terminal, offer the fix for a problem and run the corrected command in
+# place of this one. Arguments: the problem, its subject, the original command.
+# Returns when nobody can answer or no fix was chosen; then report the problem.
+offer_fix() {
+    interactive || return 0
+    run_menu_helper fix "$@"
+    fix_exit=$?
+    [ "$fix_exit" -eq 199 ] || exit "$fix_exit"
+}
+
+# Print what a mistyped name probably meant, such as " Did you mean work?"
+suggest() {
+    run_menu_helper suggest "$@" 2>/dev/null || :
 }
 
 require_profile_name() {
     valid_profile_name "$1" || fail "invalid profile name: $1" 64
 }
 
+# Arguments: a profile directory, its name, and the original command.
 require_profile() {
-    { [ -d "$1" ] && [ ! -L "$1" ]; } || fail "profile does not exist: $2"
+    { [ -d "$1" ] && [ ! -L "$1" ]; } && return 0
+    missing_profile=$2
+    shift 2
+    offer_fix unknown "$missing_profile" "$@"
+    [ "$#" -ne 1 ] || fail "profile does not exist: ${missing_profile}.$(suggest "$missing_profile" commands)"
+    fail "profile does not exist: ${missing_profile}.$(suggest "$missing_profile")"
 }
 
+# Arguments: a credential file, its profile, and the original command.
 require_auth() {
-    if [ ! -f "$1" ] || [ ! -r "$1" ] || [ ! -s "$1" ]; then
-        fail "profile is not signed in: $2 (run: codex-switch login $2)"
-    fi
+    [ -f "$1" ] && [ -r "$1" ] && [ -s "$1" ] && return 0
+    signed_out_profile=$2
+    shift 2
+    offer_fix signed-out "$signed_out_profile" "$@"
+    fail "profile is not signed in: ${signed_out_profile} (run: codex-switch login ${signed_out_profile})"
+}
+
+# Arguments: the exit status without an active profile, and the original command.
+use_active_profile() {
+    profile=$active_profile
+    [ -z "$profile" ] || [ ! -d "${HOME}/.codex-${profile}" ] || return 0
+    no_profile_exit=$1
+    shift
+    offer_fix no-account '' "$@"
+    [ -z "$profile" ] || fail "profile does not exist: ${profile}"
+    fail 'no active profile; select one with: codex-switch <profile>' "$no_profile_exit"
 }
 
 write_marker() {
@@ -217,16 +279,7 @@ migrate_sqlite_state() {
     sqlite_migration_needed || return 0
     migration_helper=${CODEX_SWITCH_MIGRATION_HELPER-"${script_dir}/codex-switch-migrate.py"}
     [ -f "$migration_helper" ] || fail "could not find SQLite migration helper: ${migration_helper}"
-
-    if [ -n "${CODEX_SWITCH_PYTHON-}" ]; then
-        python_command=$CODEX_SWITCH_PYTHON
-    elif command -v python3 >/dev/null 2>&1; then
-        python_command=python3
-    elif command -v python >/dev/null 2>&1; then
-        python_command=python
-    else
-        fail 'Python 3 is required once to merge existing profile session metadata'
-    fi
+    find_python || fail 'Python 3 is required once to merge existing profile session metadata'
     "$python_command" "$migration_helper" --active-home "$active_home" ||
         fail 'legacy profile session metadata could not be migrated; close running Codex sessions and retry'
 }
@@ -276,7 +329,15 @@ find_codex() {
     codex_command=${CODEX_SWITCH_CODEX_BIN-codex}
     [ -n "$codex_command" ] || fail 'CODEX_SWITCH_CODEX_BIN must not be empty'
     command -v "$codex_command" >/dev/null 2>&1 ||
-        fail "could not find Codex executable: ${codex_command}"
+        fail "could not find Codex executable: ${codex_command} (install it with: npm install -g @openai/codex)"
+}
+
+exec_dashboard() {
+    dashboard_helper=${CODEX_SWITCH_DASHBOARD_HELPER-"${script_dir}/codex-switch-dashboard.py"}
+    [ -f "$dashboard_helper" ] || fail "could not find dashboard helper: ${dashboard_helper}"
+    find_python || fail 'Python 3 is required for the profile dashboard and quota rotation'
+    find_codex
+    exec "$python_command" "$dashboard_helper" --codex-bin "$codex_command" "$@"
 }
 
 shared_resume_requested() {
@@ -290,27 +351,72 @@ shared_resume_requested() {
 invoke_shared_resume() {
     resume_helper=${CODEX_SWITCH_RESUME_HELPER-"${script_dir}/codex-switch-resume.py"}
     [ -f "$resume_helper" ] || fail "could not find shared conversation helper: ${resume_helper}"
-    if [ -n "${CODEX_SWITCH_PYTHON-}" ]; then
-        python_command=$CODEX_SWITCH_PYTHON
-    elif command -v python3 >/dev/null 2>&1; then
-        python_command=python3
-    elif command -v python >/dev/null 2>&1; then
-        python_command=python
-    else
-        fail 'Python 3 is required for shared conversation search'
-    fi
+    find_python || fail 'Python 3 is required for shared conversation search'
     "$python_command" "$resume_helper" --active-home "$active_home" \
         --profile "$profile" --codex-bin "$codex_command" "$@"
+}
+
+# Run Codex with the credentials in one directory and the shared local state.
+run_codex() {
+    CODEX_HOME=$1
+    CODEX_SQLITE_HOME=$active_home
+    export CODEX_HOME
+    export CODEX_SQLITE_HOME
+    unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_IDENTITY_TOKEN_FILE OPENAI_FEDERATION_RULE_ID
+    shift
+
+    # File storage is intentional: auth.json is explicitly namespaced by
+    # CODEX_HOME. Each profile therefore owns one refresh-token cache.
+    # A reused daemon may retain another login's runtime auth. Start a process
+    # for this profile, and preserve deliberate cross-account local resumes.
+    # Creator metadata stays intact; only the optional CLI resume gate is off.
+    "$codex_command" -c 'cli_auth_credentials_store="file"' \
+        -c 'features.cli_resume_account_check=false' --no-daemon "$@"
+}
+
+# Sign in to a profile. Until that succeeds, its saved login, the active profile
+# and the list of profiles all stay as they are.
+login_profile() {
+    find_codex
+    new_profile=
+    [ -e "$profile_home" ] || [ -L "$profile_home" ] || new_profile=1
+    prepare_profile_home
+    login_home=$profile_home
+    if [ -s "${profile_home}/auth.json" ]; then
+        # Codex revokes and deletes a saved login before the new one succeeds.
+        # Sign in to a temporary home, so that cancelling cannot lose this one.
+        login_stage=$(mktemp -d "${profile_home}/.codex-switch-login.XXXXXX") ||
+            fail "could not create a temporary login home for ${profile}"
+        login_home=$login_stage
+        [ ! -e "${active_home}/config.toml" ] || ln -s "${active_home}/config.toml" "${login_home}/config.toml" ||
+            fail "could not share config.toml with the login for ${profile}"
+    fi
+
+    run_codex "$login_home" login "$@"
+    login_exit=$?
+    [ "$login_exit" -ne 0 ] || [ -s "${login_home}/auth.json" ] || login_exit=1
+    if [ "$login_exit" -ne 0 ]; then
+        [ -z "$new_profile" ] || rm -rf "$profile_home"
+        printf 'codex-switch: sign-in did not finish, so nothing changed.%s\n' \
+            "${active_profile:+ The active account is still ${active_profile}.}" >&2
+        exit "$login_exit"
+    fi
+    if [ -n "$login_stage" ]; then
+        { chmod 600 "${login_home}/auth.json" && mv -f "${login_home}/auth.json" "${profile_home}/auth.json"; } ||
+            fail "could not save the new login for ${profile}"
+    fi
+    if [ "${CODEX_SWITCH_KEEP_ACTIVE-}" = 1 ] && [ -n "$active_profile" ]; then
+        printf 'Signed in to Codex profile: %s\n' "$profile"
+    else
+        write_marker "$profile"
+        printf 'Signed in and selected Codex profile: %s\n' "$profile"
+    fi
+    exit 0
 }
 
 exec_codex() {
     find_codex
     prepare_profile_home
-    CODEX_HOME=$profile_home
-    CODEX_SQLITE_HOME=$active_home
-    export CODEX_HOME
-    export CODEX_SQLITE_HOME
-    unset OPENAI_API_KEY CODEX_API_KEY CODEX_ACCESS_TOKEN OPENAI_IDENTITY_TOKEN_FILE OPENAI_FEDERATION_RULE_ID
 
     if [ "$command_name" = resume ] || shared_resume_requested "$@"; then
         shift
@@ -318,23 +424,69 @@ exec_codex() {
         exit "$?"
     fi
 
-    # File storage is intentional: auth.json is explicitly namespaced by
-    # CODEX_HOME. Each profile therefore owns one refresh-token cache.
     # Keep Codex attached to the terminal, with its output unchanged. On a
     # failure, ask Codex itself for auth details before adding a recovery hint.
-    # A reused daemon may retain another login's runtime auth. Start a process
-    # for this profile, and preserve deliberate cross-account local resumes.
-    # Creator metadata stays intact; only the optional CLI resume gate is off.
-    "$codex_command" -c 'cli_auth_credentials_store="file"' \
-        -c 'features.cli_resume_account_check=false' --no-daemon "$@"
+    run_codex "$profile_home" "$@"
     codex_exit=$?
     if [ "$codex_exit" -eq 1 ] && { [ "$command_name" = run ] || [ "$command_name" = status ]; }; then
         dashboard_helper=${CODEX_SWITCH_DASHBOARD_HELPER-"${script_dir}/codex-switch-dashboard.py"}
-        if [ -f "$dashboard_helper" ] && command -v python3 >/dev/null 2>&1; then
-            python3 "$dashboard_helper" --diagnose "$codex_command" "$profile" || :
+        if [ -f "$dashboard_helper" ] && find_python; then
+            "$python_command" "$dashboard_helper" --diagnose "$codex_command" "$profile"
+            if [ "$?" -eq 3 ]; then
+                [ "$command_name" = run ] || set --
+                offer_fix signed-out "$profile" "$command_name" "$profile" "$@"
+            fi
         fi
     fi
     exit "$codex_exit"
+}
+
+list_profile_names() {
+    for profile_dir in "${HOME}"/.codex-*; do
+        [ -d "$profile_dir" ] && [ ! -L "$profile_dir" ] || continue
+        ! valid_profile_name "${profile_dir##*/.codex-}" || printf '%s\taccount\n' "${profile_dir##*/.codex-}"
+    done
+}
+
+# Suggest what can follow the given words, as "value<TAB>description" lines. The
+# last word is still being typed; the shell filters and completes file names.
+print_completions() {
+    if [ "$#" -le 1 ]; then
+        printf '%s\t%s\n' \
+            continue 'after a limit: move to the best account and reopen the last conversation' \
+            resume 'search and resume local conversations' \
+            switch 'select an account' \
+            next 'select the account with the most quota left' \
+            dashboard 'show the quota of every account' \
+            run 'run Codex as an account without selecting it' \
+            login 'sign in to an account' \
+            list 'list accounts' \
+            current 'print the active account' \
+            status "check an account's login" \
+            add 'create an account without signing in' \
+            logout 'sign out of an account' \
+            remove 'delete an account from this computer'
+        list_profile_names
+        return
+    fi
+    for current_word do :; done
+    case "${1}:${current_word}" in
+        resume:-*) set -- --last "resume this folder's newest conversation" --search 'match titles, folders and IDs' \
+            --all 'with --last, take the newest from any folder' --fork 'continue in a copy with a new ID' \
+            --cwd 'run in another folder' --list 'print matches' --json 'print matches as JSON' ;;
+        continue:-*) set -- --fork 'continue in a copy with a new ID' --cwd 'run in another folder' \
+            --all 'take the newest conversation from any folder' ;;
+        dashboard:-*|home:-*) set -- --watch 'refresh every few seconds' --refresh 'ignore cached quota' \
+            --refresh-auth 'renew saved logins' --json 'print JSON' ;;
+        next:-*|auto:-*) set -- --json 'print JSON' ;;
+        login:-*|auth:-*) set -- --device-auth 'sign in from another device' ;;
+        switch:*|run:*|resume:*|login:*|auth:*|logout:*|remove:*|status:*|dashboard:*|home:*)
+            [ "$#" -ne 2 ] || list_profile_names
+            return
+            ;;
+        *) return ;;
+    esac
+    printf '%s\t%s\n' "$@"
 }
 
 case "${1-}" in
@@ -345,8 +497,11 @@ case "${1-}" in
         ;;
 esac
 
-if [ "$#" -eq 0 ]; then
-    printf '%s\n\n' 'codex-switch: a command or profile is required' >&2
+menu_helper=${CODEX_SWITCH_MENU_HELPER-"${script_dir}/codex-switch-menu.py"}
+if [ "$#" -eq 0 ] && { ! interactive || ! find_python || [ ! -f "$menu_helper" ]; }; then
+    usage_problem='a command or profile is required'
+    ! interactive || find_python || usage_problem='the menu needs Python 3.9 or later; without it, name an account'
+    printf 'codex-switch: %s\n\n' "$usage_problem" >&2
     usage >&2
     exit 64
 fi
@@ -359,8 +514,10 @@ esac
 active_home="${HOME}/.codex"
 active_marker="${active_home}/.codex-switch-active"
 marker_tmp=
+login_stage=
 cleanup() {
     [ -z "$marker_tmp" ] || rm -f "$marker_tmp"
+    [ -z "$login_stage" ] || rm -rf "$login_stage"
 }
 trap 'cleanup' EXIT HUP INT TERM
 
@@ -370,9 +527,10 @@ if [ -f "$active_marker" ] && IFS= read -r marker_profile < "$active_marker" &&
     active_profile=$marker_profile
 fi
 
-command_name=$1
+command_name=${1-__menu}
 case $command_name in
     switch)
+        [ "$#" -ne 1 ] || offer_fix no-name '' "$1"
         [ "$#" -eq 2 ] || fail "${command_name} requires exactly one profile" 64
         if [ "$2" = "auto" ] || [ "$2" = "next" ]; then
             command_name=next
@@ -387,24 +545,33 @@ case $command_name in
         require_profile_name "$profile"
         ;;
     auth|login)
+        [ "$#" -ne 1 ] || offer_fix no-name '' "$1"
         [ "$#" -ge 2 ] || fail "${command_name} requires a profile" 64
         profile=$2
         require_profile_name "$profile"
         ;;
-    current|list|shell-init)
+    current|list)
         [ "$#" -eq 1 ] || fail "${command_name} does not accept arguments" 64
         ;;
-    dashboard|home|next|auto)
+    shell-init)
+        [ "$#" -eq 1 ] || { [ "$#" -eq 2 ] && [ "$2" = fish ]; } || fail 'shell-init accepts only: fish' 64
         ;;
-    run|resume)
-        ;;
-    status)
+    dashboard|home|next|auto|run|resume|continue|status|__menu|__complete)
         ;;
     *)
-        [ "$#" -eq 1 ] || fail 'expected exactly one profile argument' 64
+        if [ "$#" -ne 1 ]; then
+            if valid_profile_name "$1" && [ -d "${HOME}/.codex-$1" ]; then
+                fail "to pass arguments to Codex as $1, use: codex-switch run $1 ..." 64
+            fi
+            offer_fix command "$1" "$@"
+            fail "unknown command: $1.$(suggest "$1" commands only)" 64
+        fi
         command_name=switch
         profile=$1
-        require_profile_name "$profile"
+        valid_profile_name "$profile" || {
+            offer_fix unknown "$profile" "$@"
+            fail "invalid profile name: ${profile}.$(suggest "$profile" commands)" 64
+        }
         ;;
 esac
 
@@ -412,11 +579,29 @@ umask 077
 mkdir -p "$active_home" || fail "could not create Codex home: ${active_home}"
 
 case $command_name in
+    __menu)
+        find_codex
+        run_menu_helper menu
+        exit "$?"
+        ;;
+    __complete)
+        shift
+        print_completions "$@"
+        ;;
     current)
         [ -n "$active_profile" ] || fail 'no active profile'
         printf '%s\n' "$active_profile"
         ;;
     shell-init)
+        [ "$#" -eq 1 ] || {
+            cat <<'EOF'
+# Route ordinary Codex CLI commands through the active codex-switch profile.
+function codex --wraps codex
+    command codex-switch run -- $argv
+end
+EOF
+            exit 0
+        }
         cat <<'EOF'
 # Route ordinary Codex CLI commands through the active codex-switch profile.
 codex() {
@@ -451,13 +636,20 @@ EOF
     auth|login)
         shift 2
         profile_home="${HOME}/.codex-${profile}"
-        prepare_profile_home
-        write_marker "$profile"
-        exec_codex login "$@"
+        case " $* " in
+            *' -h '*|*' --help '*|' help '*|' status '*)
+                # These only print something, so no profile is created or selected.
+                [ -d "$profile_home" ] || profile_home=$active_home
+                find_codex
+                run_codex "$profile_home" login "$@"
+                exit "$?"
+                ;;
+        esac
+        login_profile "$@"
         ;;
     logout)
         profile_home="${HOME}/.codex-${profile}"
-        require_profile "$profile_home" "$profile"
+        require_profile "$profile_home" "$profile" "$@"
         exec_codex logout
         ;;
     remove)
@@ -467,8 +659,9 @@ EOF
             printf 'Removed Codex profile: %s\n' "$profile"
             exit 0
         fi
-        require_profile "$profile_home" "$profile"
-        [ "$profile" != "$active_profile" ] || fail "cannot remove active profile: ${profile}"
+        require_profile "$profile_home" "$profile" "$@"
+        [ "$profile" != "$active_profile" ] ||
+            fail "cannot remove active profile: ${profile} (select another one first with: codex-switch <profile>)"
         rm -f "$profile_home/auth.json" || fail "could not remove credentials for ${profile}"
         remove_managed_link config.toml
         remove_managed_link skills
@@ -480,11 +673,19 @@ EOF
         ;;
     switch)
         profile_home="${HOME}/.codex-${profile}"
-        require_profile "$profile_home" "$profile"
-        require_auth "${profile_home}/auth.json" "$profile"
+        require_profile "$profile_home" "$profile" "$@"
+        require_auth "${profile_home}/auth.json" "$profile" "$@"
         prepare_profile_home
         write_marker "$profile"
         printf 'Selected Codex profile: %s\n' "$profile"
+        ;;
+    continue)
+        shift
+        find_codex
+        find_python || fail 'Python 3 is required to find conversations and compare quota'
+        [ -f "$menu_helper" ] || fail "could not find menu helper: ${menu_helper}"
+        run_menu_helper continue "$@"
+        exit "$?"
         ;;
     next|auto)
         if [ "$1" = "switch" ]; then
@@ -492,98 +693,61 @@ EOF
         else
             shift
         fi
-        dashboard_helper=${CODEX_SWITCH_DASHBOARD_HELPER-"${script_dir}/codex-switch-dashboard.py"}
-        [ -f "$dashboard_helper" ] || fail "could not find dashboard helper: ${dashboard_helper}"
-        if [ -n "${CODEX_SWITCH_PYTHON-}" ]; then
-            python_command=$CODEX_SWITCH_PYTHON
-        elif command -v python3 >/dev/null 2>&1; then
-            python_command=python3
-        elif command -v python >/dev/null 2>&1; then
-            python_command=python
-        else
-            fail 'Python 3 is required for profile auto-rotation'
-        fi
-        find_codex
-        exec "$python_command" "$dashboard_helper" --codex-bin "$codex_command" --next "$@"
+        exec_dashboard --next "$@"
         ;;
     dashboard|home)
         shift
-        dashboard_helper=${CODEX_SWITCH_DASHBOARD_HELPER-"${script_dir}/codex-switch-dashboard.py"}
-        [ -f "$dashboard_helper" ] || fail "could not find dashboard helper: ${dashboard_helper}"
-        if [ -n "${CODEX_SWITCH_PYTHON-}" ]; then
-            python_command=$CODEX_SWITCH_PYTHON
-        elif command -v python3 >/dev/null 2>&1; then
-            python_command=python3
-        elif command -v python >/dev/null 2>&1; then
-            python_command=python
-        else
-            fail 'Python 3 is required for the profile dashboard'
-        fi
-        find_codex
-        exec "$python_command" "$dashboard_helper" --codex-bin "$codex_command" "$@"
+        exec_dashboard "$@"
         ;;
     status)
         if [ "$#" -ge 2 ] && { [ "$2" = "--dashboard" ] || [ "$2" = "--all" ] || [ "$2" = "-d" ] || [ "$2" = "--json" ]; }; then
-            flag=$2
-            shift 2
-            dashboard_helper=${CODEX_SWITCH_DASHBOARD_HELPER-"${script_dir}/codex-switch-dashboard.py"}
-            [ -f "$dashboard_helper" ] || fail "could not find dashboard helper: ${dashboard_helper}"
-            if [ -n "${CODEX_SWITCH_PYTHON-}" ]; then
-                python_command=$CODEX_SWITCH_PYTHON
-            elif command -v python3 >/dev/null 2>&1; then
-                python_command=python3
-            elif command -v python >/dev/null 2>&1; then
-                python_command=python
-            else
-                fail 'Python 3 is required for the profile dashboard'
-            fi
-            find_codex
-            exec "$python_command" "$dashboard_helper" --codex-bin "$codex_command" "$flag" "$@"
+            shift
+            exec_dashboard "$@"
         fi
         if [ "$#" -eq 2 ]; then
             profile=$2
             require_profile_name "$profile"
         else
-            [ -n "$active_profile" ] || fail 'no active profile'
-            profile=$active_profile
+            use_active_profile 1 "$@"
         fi
         profile_home="${HOME}/.codex-${profile}"
-        require_profile "$profile_home" "$profile"
+        require_profile "$profile_home" "$profile" "$@"
         exec_codex login status
         ;;
     resume)
         shift
-        profile=$active_profile
-        if [ "$#" -gt 0 ] && valid_profile_name "$1" && [ -d "${HOME}/.codex-$1" ]; then
-            profile=$1
+        case ${1-} in
+            ????????-????-????-????-????????????) explicit_profile= ;;
+            *) explicit_profile=${1-} ;;
+        esac
+        if valid_profile_name "$explicit_profile"; then
+            profile=$explicit_profile
+            require_profile "${HOME}/.codex-${profile}" "$profile" resume "$@"
             shift
+        else
+            use_active_profile 64 resume "$@"
         fi
-        [ -n "$profile" ] || fail 'resume requires a profile when none is active' 64
         profile_home="${HOME}/.codex-${profile}"
-        require_profile "$profile_home" "$profile"
-        require_auth "${profile_home}/auth.json" "$profile"
+        require_auth "${profile_home}/auth.json" "$profile" resume "$profile" "$@"
         exec_codex resume "$@"
         ;;
     run)
+        # An explicit profile is used for this launch only. The active one stays.
         shift
         if [ "${1-}" = -- ]; then
             shift
-            [ -n "$active_profile" ] || fail 'no active profile; select one with: codex-switch <profile>'
-            profile=$active_profile
+            use_active_profile 1 run -- "$@"
         elif [ "$#" -gt 0 ] && valid_profile_name "$1" && [ -d "${HOME}/.codex-$1" ]; then
             profile=$1
             shift
-            # Searching/cancelling the picker is read-only. Selection re-enters
-            # run with an explicit conversation ID and selects the profile then.
-            if ! shared_resume_requested "$@"; then
-                write_marker "$profile"
-            fi
+            [ "${1-}" != -- ] || shift
         else
-            [ -n "$active_profile" ] || fail 'run requires a profile when none is active' 64
-            profile=$active_profile
+            # One word could be a mistyped profile, a prompt or a Codex command.
+            ! valid_profile_name "${1-}" || offer_fix prompt "$1" run "$@"
+            use_active_profile 64 run "$@"
         fi
         profile_home="${HOME}/.codex-${profile}"
-        require_profile "$profile_home" "$profile"
+        require_profile "$profile_home" "$profile" run "$profile" "$@"
         exec_codex "$@"
         ;;
 esac

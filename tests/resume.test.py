@@ -121,13 +121,71 @@ class ResumeTests(unittest.TestCase):
             launch.assert_not_called()
 
     def test_last_uses_latest_match_and_preserves_native_arguments(self):
-        conversations = [{"id": FIRST, "name": "Review B10 file bindings", "cwd": "/research", "updated_at": 2}]
+        conversations = [{"id": FIRST, "name": "Review B10 file bindings", "cwd": os.getcwd(), "updated_at": 2}]
         with patch.object(resume, "list_conversations", return_value=conversations), \
                 patch.object(resume, "launch_resume", return_value=7) as launch:
             result = resume.main(["--active-home", "/test/.codex", "--profile", "work",
                 "--codex-bin", "codex", "--last", "--search", "bindings", "--", "--model", "test-model"])
         self.assertEqual(result, 7)
         self.assertEqual(launch.call_args.args[3:], (FIRST, ["--model", "test-model"]))
+
+    def run_resume(self, *arguments, launch_status=0):
+        """Run `resume` on one conversation here and a newer one elsewhere. Returns the launch, if any."""
+        with tempfile.TemporaryDirectory() as root:
+            here, other = Path(root).resolve() / "here", Path(root).resolve() / "other"
+            here.mkdir()
+            other.mkdir()
+            conversations = [
+                {"id": SECOND, "name": "Newer elsewhere", "cwd": str(other), "updated_at": 2},
+                {"id": FIRST, "name": "Older here", "cwd": str(here), "updated_at": 1},
+            ]
+            self.output, previous = io.StringIO(), os.getcwd()
+            os.chdir(here)
+            try:
+                with contextlib.redirect_stdout(self.output), \
+                        patch.object(resume, "list_conversations", return_value=conversations), \
+                        patch.object(resume.subprocess, "call", return_value=launch_status) as call:
+                    result = resume.main(["--active-home", str(Path(root, ".codex")), "--profile", "work", "--codex-bin", "codex",
+                                          *(argument.format(other=other) for argument in arguments)])
+            finally:
+                os.chdir(previous)
+            self.assertEqual(result, launch_status)
+            if not call.called:
+                return None
+            command = call.call_args.args[0]
+            folder = Path(call.call_args.kwargs["cwd"]).name
+            self.assertEqual(command[command.index("-C") + 1], call.call_args.kwargs["cwd"])
+            return command[command.index("run"):command.index("-C")], folder, command[command.index("-C") + 2:]
+
+    def test_this_folder_is_listed_first_and_json_keeps_newest_first(self):
+        self.assertIsNone(self.run_resume("--list"))
+        listing = self.output.getvalue()
+        order = [listing.index(text) for text in ("This folder", "Older here", "Other folders", "Newer elsewhere")]
+        self.assertEqual(order, sorted(order))
+        self.assertIsNone(self.run_resume("--json"))
+        self.assertEqual([row["id"] for row in json.loads(self.output.getvalue())["conversations"]], [SECOND, FIRST])
+
+    def test_last_picks_from_this_folder_unless_all_is_given(self):
+        self.assertEqual(self.run_resume("--last"), (["run", "work", "resume", FIRST], "here", []))
+        self.assertEqual(self.run_resume("--last", "--all"), (["run", "work", "resume", SECOND], "other", []))
+        with self.assertRaisesRegex(ValueError, "Add --all"):
+            self.run_resume("--last", "--search", "elsewhere")
+
+    def test_id_fork_and_folder(self):
+        self.assertEqual(self.run_resume(SECOND), (["run", "work", "resume", SECOND], "other", []))
+        self.assertEqual(self.run_resume(FIRST.upper(), "--fork", "--cwd", "{other}", "--", "--model", "x"),
+                         (["run", "work", "fork", FIRST], "other", ["--model", "x"]))
+        for wrong in (["not-an-id"], [FIRST, "--last"], [FIRST, "--json"]):
+            with self.subTest(arguments=wrong), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.run_resume(*wrong)
+
+    def test_unlisted_id_is_left_to_codex(self):
+        unlisted = "01a1d6f2-6db7-76b0-a8dc-000000000000"
+        with patch.object(resume, "list_conversations", side_effect=RuntimeError("no list")), \
+                patch.object(resume.subprocess, "call", return_value=0) as call:
+            self.assertEqual(resume.main(["--active-home", "/test/.codex", "--profile", "work", "--codex-bin", "codex", unlisted]), 0)
+        self.assertEqual(call.call_args.args[0][-4:], ["run", "work", "resume", unlisted])
+        self.assertIsNone(call.call_args.kwargs["cwd"])
 
     def test_resume_reenters_guarded_launcher_without_a_shell(self):
         with patch.object(resume.subprocess, "call", return_value=3) as launch:
