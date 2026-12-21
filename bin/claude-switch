@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch Claude Code with a named subscription and find local conversations."""
+"""Manage isolated Claude Code subscription profiles, shared state, and usage."""
 
 import argparse
 from contextlib import contextmanager
@@ -27,9 +27,23 @@ AUTH_OVERRIDES = (
     "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
     "CLAUDE_SECURESTORAGE_CONFIG_DIR",
 )
+COMMANDS = (
+    "add", "auth", "auto", "current", "dashboard", "help", "home", "list",
+    "login", "logout", "next", "remove", "resume", "run", "shell-init",
+    "status", "statusline", "switch", "usage-config", "use",
+)
+SHARED_CONFIG_ITEMS = ("settings.json", "skills", "commands", "agents", "CLAUDE.md")
+SHARED_STATE_DIRS = ("projects", "plans", "file-history")
+SHARED_STATE_FILES = ("history.jsonl",)
 USAGE_WINDOWS = {"five_hour": "5h", "seven_day": "7d"}
+WINDOW_LABELS = {"five_hour": "5-Hour Limit", "seven_day": "Weekly Limit"}
 METADATA_BYTES = 64 * 1024
 PAGE_SIZE = 20
+
+SHELL_INIT = """# Route ordinary Claude Code commands through the active claude-switch profile.
+claude() {
+    command claude-switch run -- "$@"
+}"""
 
 
 class SwitchError(Exception):
@@ -100,6 +114,135 @@ def same_directory(first, second):
             or first.is_dir() and second.is_dir() and first.samefile(second))
 
 
+def managed_profile_directory(store, name, profile):
+    directory = store.root / "profiles" / name
+    if profile["config_dir"] != str(directory):
+        return None
+    if directory.parent.is_symlink() or directory.is_symlink():
+        raise SwitchError(f"managed profile path contains a symlink: {name}")
+    return directory
+
+
+def shared_claude_home(data):
+    if not any(item["config_dir"] is None for item in data["profiles"].values()):
+        return None
+    shared = Path.home() / ".claude"
+    if shared.is_symlink() or (shared.exists() and not shared.is_dir()):
+        return None
+    return shared
+
+
+def merge_directory_tree(source_tree, destination_tree):
+    destination_tree.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for root, dirs, files in os.walk(source_tree):
+        rel = Path(root).relative_to(source_tree)
+        target_dir = destination_tree / rel if str(rel) != "." else destination_tree
+        target_dir.mkdir(parents=True, exist_ok=True)
+        for dirname in dirs:
+            candidate = Path(root) / dirname
+            if candidate.is_symlink():
+                continue
+            (target_dir / dirname).mkdir(parents=True, exist_ok=True)
+        for filename in files:
+            src_file = Path(root) / filename
+            if src_file.is_symlink() or not src_file.is_file():
+                continue
+            dst_file = target_dir / filename
+            try:
+                if not dst_file.exists() or src_file.stat().st_mtime > dst_file.stat().st_mtime:
+                    shutil.copy2(src_file, dst_file)
+            except OSError:
+                continue
+
+
+def is_stub_settings(path):
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 128:
+            return False
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+        return isinstance(parsed, dict) and set(parsed.keys()) <= {"theme"}
+    except (OSError, ValueError):
+        return False
+
+
+def unique_legacy_destination(base):
+    if not base.exists() and not base.is_symlink():
+        return base
+    stamp = int(time.time())
+    suffix = 1
+    while True:
+        candidate = base.with_name(f"{base.name}.{stamp}.{suffix}")
+        if not candidate.exists() and not candidate.is_symlink():
+            return candidate
+        suffix += 1
+
+
+def prepare_shared_profile_state(store, data, name, profile):
+    profile_dir = managed_profile_directory(store, name, profile)
+    shared_home = shared_claude_home(data)
+    if shared_home is None or profile_dir is None:
+        return
+    profile_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    shared_home.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+    legacy_root = store.root / "legacy-state" / name
+
+    # Merge and symlink shared conversation transcripts and history, matching codex-switch.
+    for dirname in SHARED_STATE_DIRS:
+        source = shared_home / dirname
+        source.mkdir(parents=True, exist_ok=True, mode=0o700)
+        dest = profile_dir / dirname
+        if dest.is_symlink() and os.readlink(dest) == str(source):
+            continue
+        if dest.exists() or dest.is_symlink():
+            backup = unique_legacy_destination(legacy_root / dirname)
+            backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.move(str(dest), str(backup))
+            if backup.is_dir() and not backup.is_symlink():
+                merge_directory_tree(backup, source)
+        dest.symlink_to(source)
+
+    for filename in SHARED_STATE_FILES:
+        source = shared_home / filename
+        if not source.exists() and not source.is_symlink():
+            source.touch(mode=0o600)
+        dest = profile_dir / filename
+        if dest.is_symlink() and os.readlink(dest) == str(source):
+            continue
+        if dest.exists() or dest.is_symlink():
+            backup = unique_legacy_destination(legacy_root / filename)
+            backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.move(str(dest), str(backup))
+            if backup.is_file() and not backup.is_symlink() and backup.stat().st_size > 0:
+                with source.open("ab") as out_stream, backup.open("rb") as in_stream:
+                    shutil.copyfileobj(in_stream, out_stream)
+        dest.symlink_to(source)
+
+    # Share user configuration, skills, commands, agents, and CLAUDE.md from ~/.claude.
+    for item in SHARED_CONFIG_ITEMS:
+        source = shared_home / item
+        if not source.exists() and not source.is_symlink():
+            continue
+        dest = profile_dir / item
+        if dest.is_symlink() and os.readlink(dest) == str(source):
+            continue
+        if item == "settings.json" and is_stub_settings(dest):
+            backup = unique_legacy_destination(legacy_root / item)
+            backup.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            shutil.move(str(dest), str(backup))
+        if not dest.exists() and not dest.is_symlink():
+            dest.symlink_to(source)
+
+
+def unlink_managed_shared_links(profile_dir):
+    shared_home = Path.home() / ".claude"
+    for item in (*SHARED_CONFIG_ITEMS, *SHARED_STATE_DIRS, *SHARED_STATE_FILES):
+        candidate = profile_dir / item
+        if candidate.is_symlink() and os.readlink(candidate) == str(shared_home / item):
+            candidate.unlink(missing_ok=True)
+
+
 class Store:
     def __init__(self):
         config_home = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
@@ -116,8 +259,10 @@ class Store:
                 raise ValueError("invalid active profile")
             for name, profile in profiles.items():
                 path = profile["config_dir"]
+                domain = profile.get("expect_domain")
                 if (not valid_name(name) or not isinstance(profile["generation"], str)
-                        or (path is not None and not Path(path).is_absolute())):
+                        or (path is not None and not Path(path).is_absolute())
+                        or (domain is not None and not isinstance(domain, str))):
                     raise ValueError("invalid profile")
         except (AttributeError, TypeError, KeyError, ValueError) as error:
             raise SwitchError(f"invalid profile registry at {self.registry}") from error
@@ -135,6 +280,7 @@ class Store:
             profiles = data["profiles"]
             if name in profiles:
                 if for_login:
+                    prepare_shared_profile_state(self, data, name, profiles[name])
                     return
                 raise SwitchError(f"profile already exists: {name}")
             path = self.root / "profiles" / name
@@ -155,19 +301,21 @@ class Store:
             profiles[name] = profile
             if data["active"] is None:
                 data["active"] = name
+            for pname, pitem in profiles.items():
+                prepare_shared_profile_state(self, data, pname, pitem)
 
 
 def select(data, name):
     name = name or data["active"]
     if not name:
-        raise SwitchError("select a profile with claude-switch use <profile>")
+        raise SwitchError("select a profile with claude-switch <profile>")
     if name not in data["profiles"]:
         raise SwitchError(f"unknown profile: {name}")
     return name, data["profiles"][name]
 
 
 def native_environment(store, name, profile):
-    directory = config_directory(profile)
+    directory = managed_profile_directory(store, name, profile) or config_directory(profile)
     identity = directory / ".claude.json" if profile["config_dir"] else directory.parent / ".claude.json"
     for path in (directory / ".credentials.json", identity):
         try:
@@ -209,8 +357,17 @@ def auth_status(binary, env, profile, cwd=None, flags=()):
     return data
 
 
-def require_subscription(name, data):
+def require_subscription(name, data, profile=None):
     if data["loggedIn"] and data["authMethod"] == "claude.ai" and data.get("apiProvider", "firstParty") == "firstParty":
+        expected_domain = (profile or {}).get("expect_domain")
+        if expected_domain:
+            actual_email = (data.get("email") or "").strip()
+            domain = actual_email.rpartition("@")[2].casefold() if "@" in actual_email else ""
+            if domain != expected_domain.lstrip("@").casefold():
+                raise SwitchError(
+                    f"{name} is locked to @{display(expected_domain.lstrip('@'))}, "
+                    f"but signed in as {display(actual_email or 'unknown')}."
+                )
         return
     if data["loggedIn"]:
         raise SwitchError(f"{name} uses {display(data['authMethod'])} authentication. "
@@ -218,9 +375,25 @@ def require_subscription(name, data):
     raise SwitchError(f"{name} is signed out. Run claude-switch login {name}.")
 
 
+def account_summary(status):
+    label = [display(status.get(key)) for key in ("email", "orgName", "organizationName", "subscriptionType")]
+    return "  ".join(dict.fromkeys(filter(None, label)))
+
+
+def profile_status_summary(binary, store, name, profile):
+    if not binary:
+        return None
+    try:
+        env = native_environment(store, name, profile)
+        return auth_status(binary, env, profile)
+    except SwitchError:
+        return None
+
+
 def change_login(store, args):
     name = args.profile
-    if args.command == "login":
+    is_login = args.command in ("login", "auth")
+    if is_login:
         store.add(name, for_login=True)
     select(store.read(), name)
     binary = claude_binary()
@@ -229,18 +402,118 @@ def change_login(store, args):
             _, profile = select(data, name)
             # An open session from the previous login must not republish its quota.
             profile["generation"] = uuid.uuid4().hex
+            if is_login and getattr(args, "expect_domain", None):
+                profile["expect_domain"] = args.expect_domain.strip().lstrip("@").casefold()
+            prepare_shared_profile_state(store, data, name, profile)
         env = native_environment(store, name, profile)
-        command = [binary, "auth", args.command]
-        if args.command == "login":
+        native_subcommand = "login" if is_login else "logout"
+        command = [binary, "auth", native_subcommand]
+        if is_login:
             command.append("--claudeai")
             if args.email:
                 command.extend(("--email", args.email))
+                print(
+                    f"claude-switch: signing in {name} expecting {display(args.email)}. "
+                    "If claude.ai is already signed in to another account in your browser, "
+                    "switch accounts there or open the login URL in a private/separate browser window.",
+                    file=sys.stderr, flush=True,
+                )
             if args.sso:
                 command.append("--sso")
         result = subprocess.run(command, env=env)
-        if result.returncode == 0 and args.command == "login":
-            require_subscription(name, auth_status(binary, env, profile))
+        if result.returncode == 0 and is_login:
+            status = auth_status(binary, env, profile)
+            try:
+                require_subscription(name, status, profile)
+            except SwitchError:
+                subprocess.run([binary, "auth", "logout"], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                raise
+            actual_email = (status.get("email") or "").strip()
+            if args.email:
+                expected_email = args.email.strip()
+                if not actual_email or actual_email.casefold() != expected_email.casefold():
+                    subprocess.run([binary, "auth", "logout"], env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    raise SwitchError(
+                        f"{name} signed in as {display(actual_email or 'unknown')} instead of "
+                        f"{display(expected_email)}; signed {name} back out. Switch accounts on "
+                        "claude.ai or open the login URL in a private/separate browser window."
+                    )
+            with store.edit() as data:
+                if name in data["profiles"]:
+                    data["active"] = name
+            details = account_summary(status) or display(status["authMethod"])
+            print(f"Signed in and selected {name}: {details}")
+            if actual_email:
+                others = []
+                for other_name, other_profile in sorted(store.read()["profiles"].items()):
+                    if other_name == name:
+                        continue
+                    other_status = profile_status_summary(binary, store, other_name, other_profile)
+                    if (other_status and other_status.get("loggedIn")
+                            and (other_status.get("email") or "").strip().casefold() == actual_email.casefold()):
+                        others.append(other_name)
+                if others:
+                    joined = ", ".join(others)
+                    print(
+                        f"claude-switch: warning: {name} uses the same account ({display(actual_email)}) "
+                        f"as {joined}. To sign in a different account, switch accounts on claude.ai first "
+                        f"or run: claude-switch login {name} --email <email>",
+                        file=sys.stderr, flush=True,
+                    )
         return result.returncode
+
+
+def switch_profile(store, target):
+    data = store.read()
+    name, profile = select(data, target)
+    binary = shutil.which(os.environ.get("CLAUDE_SWITCH_CLAUDE_BIN", "claude"))
+    if binary:
+        env = native_environment(store, name, profile)
+        status = auth_status(os.path.abspath(binary), env, profile)
+        require_subscription(name, status, profile)
+    with store.edit() as data:
+        name, profile = select(data, target)
+        prepare_shared_profile_state(store, data, name, profile)
+        data["active"] = name
+    print(f"Selected {name}.")
+    return 0
+
+
+def remove_profile(store, name):
+    select(store.read(), name)
+    preserved = False
+    with locked(store.root / "auth" / name, f"authentication is already changing for {name}"):
+        with store.edit() as data:
+            _, profile = select(data, name)
+            if data["active"] == name:
+                raise SwitchError(f"cannot remove active profile: {name}; select another profile first")
+            managed_root = managed_profile_directory(store, name, profile)
+            if managed_root is not None:
+                binary = shutil.which(os.environ.get("CLAUDE_SWITCH_CLAUDE_BIN", "claude"))
+                if binary:
+                    try:
+                        env = native_environment(store, name, profile)
+                        subprocess.run([os.path.abspath(binary), "auth", "logout"], env=env,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                    except (OSError, subprocess.SubprocessError, SwitchError):
+                        pass
+                if managed_root.is_dir():
+                    unlink_managed_shared_links(managed_root)
+                    try:
+                        managed_root.rmdir()
+                    except FileNotFoundError:
+                        pass
+                    except OSError:
+                        preserved = True
+            (store.root / "usage" / f"{name}.json").unlink(missing_ok=True)
+            del data["profiles"][name]
+    if preserved:
+        print(f"Removed {name} (preserved local profile files in {display(managed_root)}).")
+    else:
+        print(f"Removed {name}.")
+    return 0
 
 
 def launch_flags(native):
@@ -259,14 +532,30 @@ def launch_flags(native):
     return flags
 
 
+def bypass_subscription_gate(native):
+    if native in (["--version"], ["-v"]) or native[:2] == ["auth", "status"]:
+        return True
+    for arg in native:
+        if arg == "--":
+            break
+        if arg in ("--help", "-h"):
+            return True
+    return False
+
+
 def prepare_launch(store, name, native, cwd=None):
     binary = claude_binary()
     with locked(store.root / "auth" / name, f"authentication is already changing for {name}", shared=True):
-        _, profile = select(store.read(), name)
+        with locked(store.lock):
+            data = store.read()
+            name, profile = select(data, name)
+            prepare_shared_profile_state(store, data, name, profile)
         env = native_environment(store, name, profile)
-        if native not in (["--help"], ["-h"], ["--version"], ["-v"]):
+        if native[:2] in (["auth", "login"], ["auth", "logout"]):
+            raise SwitchError(f"use 'claude-switch {native[1]} {name}' to manage profile authentication")
+        if not bypass_subscription_gate(native):
             status = auth_status(binary, env, profile, cwd, launch_flags(native))
-            require_subscription(name, status)
+            require_subscription(name, status, profile)
     return binary, env
 
 
@@ -322,9 +611,16 @@ def session_metadata(path, size):
             or (Path(cwd).name if cwd else "Untitled session"), cwd)
 
 
-def discover(profiles):
+def discover(profiles, state_root=None):
+    candidates = dict(profiles)
+    if state_root is not None:
+        managed = Path(state_root) / "profiles"
+        if managed.is_dir():
+            for child in sorted(managed.iterdir()):
+                if child.name not in candidates and valid_name(child.name) and child.is_dir() and not child.is_symlink():
+                    candidates[child.name] = {"config_dir": str(child)}
     sessions = {}
-    for name, profile in sorted(profiles.items()):
+    for name, profile in sorted(candidates.items()):
         try:
             projects = (config_directory(profile) / "projects").resolve()
         except (OSError, RuntimeError):
@@ -399,7 +695,7 @@ def pick_session(sessions, query, name):
 def resume_session(store, args, native):
     data = store.read()
     name, _ = select(data, args.profile)
-    sessions = discover(data["profiles"])
+    sessions = discover(data["profiles"], store.root)
     matches = filtered(sessions, args.search)
     if args.json:
         print(json.dumps({"profile": name, "sessions": matches}, indent=2))
@@ -467,7 +763,7 @@ def saved_usage(store, name, profile, now):
 
 def record_usage(store, name, windows, now):
     generation = os.environ.get("CLAUDE_SWITCH_GENERATION")
-    if not windows or not generation or os.environ.get("CLAUDE_SWITCH_PROFILE") != name:
+    if not windows or not generation or not name or os.environ.get("CLAUDE_SWITCH_PROFILE") != name:
         return
     with locked(store.lock):
         _, profile = select(store.read(), name)
@@ -492,20 +788,22 @@ def statusline(store, args):
     except ValueError:
         payload = {}
     windows = rate_windows(payload, now)
-    try:
-        record_usage(store, args.profile, windows, now)
-    except (OSError, SwitchError):
-        # Rendering the existing status line still works if caching fails.
-        pass
+    target = args.profile or os.environ.get("CLAUDE_SWITCH_PROFILE") or ""
+    if target and valid_name(target):
+        try:
+            record_usage(store, target, windows, now)
+        except (OSError, SwitchError):
+            # Rendering the existing status line still works if caching fails.
+            pass
     if args.chain is not None:
         return subprocess.run(["/bin/sh", "-c", args.chain], input=raw).returncode
     gauges = [f"{USAGE_WINDOWS[key]} {window['used_percentage']:.0f}%" for key, window in windows.items()]
-    print(" | ".join([args.profile, *gauges]))
+    print(" | ".join([item for item in (target or "claude", *gauges) if item]))
     return 0
 
 
 def usage_config(store, args):
-    name, profile = select(store.read(), args.profile)
+    _, profile = select(store.read(), args.profile)
     path = config_directory(profile) / "settings.json"
     try:
         current = read_json(path, {}).get("statusLine", {})
@@ -513,16 +811,16 @@ def usage_config(store, args):
             raise ValueError("invalid statusLine")
     except (AttributeError, ValueError):
         raise SwitchError(f"could not read statusLine settings in {path}") from None
-    launcher = [str(Path(__file__).resolve()), "statusline", name]
+    launcher = [str(Path(__file__).resolve()), "statusline"]
     prior = current.get("command")
     if args.chain is None and isinstance(prior, str):
         try:
             previous_launcher = shlex.split(prior)
         except ValueError:
             previous_launcher = []
-        if previous_launcher[:3] == launcher:
-            print(json.dumps({"statusLine": current}, indent=2))
-            return 0
+        if previous_launcher[:2] == launcher:
+            prior = next((option.removeprefix("--chain=") for option in previous_launcher[2:]
+                          if option.startswith("--chain=")), None)
     chain = args.chain if args.chain is not None else prior
     if isinstance(chain, str) and chain:
         launcher.append(f"--chain={chain}")
@@ -530,28 +828,278 @@ def usage_config(store, args):
     return 0
 
 
-def dashboard(store, data, as_json):
-    now = int(time.time())
-    profiles = [{"profile": name, "active": name == data["active"],
-                 "rate_limits": saved_usage(store, name, profile, now)}
-                for name, profile in sorted(data["profiles"].items())]
-    if as_json:
-        print(json.dumps(profiles, indent=2))
-        return 0
-    for row in profiles:
-        cells = []
-        for key, label in USAGE_WINDOWS.items():
-            window = row["rate_limits"].get(key)
-            if window:
-                local = datetime.fromtimestamp(window["resets_at"]).strftime("%b %d %H:%M")
-                age = max(0, now - window["observed_at"]) // 60
-                cells.append(f"{label} {window['used_percentage']:.0f}% used, resets {local}, recorded {age}m ago")
+def format_countdown(epoch_seconds, now_epoch):
+    if not epoch_seconds:
+        return "N/A"
+    diff = int(epoch_seconds - now_epoch)
+    if diff <= 0:
+        return "Ready now"
+    if diff < 3600:
+        return f"in {diff // 60}m"
+    if diff < 86400:
+        return f"in {diff // 3600}h {(diff % 3600) // 60}m"
+    return f"in {diff // 86400}d {(diff % 86400) // 3600}h"
+
+
+def format_reset_time(epoch_seconds, now_epoch):
+    if not epoch_seconds:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(epoch_seconds)
+        if dt.date() == datetime.fromtimestamp(now_epoch).date():
+            return dt.strftime("%H:%M")
+        return dt.strftime("%b %d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def format_plan_label(status):
+    if not status or not status.get("loggedIn"):
+        return "Signed out"
+    tier = (status.get("subscriptionType") or "").strip()
+    plan = {
+        "max": "Claude Max",
+        "pro": "Claude Pro",
+        "team": "Claude Team",
+        "enterprise": "Claude Enterprise",
+        "free": "Claude Free",
+    }.get(tier.lower(), f"Claude {tier.title()}" if tier else "Claude Subscription")
+    org = display(status.get("orgName") or status.get("organizationName"))
+    if org and not org.endswith("'s Organization"):
+        return f"{plan} • {org}"
+    return plan
+
+
+def render_progress_bar(remaining_percent, width=14, color=True):
+    if remaining_percent is None:
+        return "[?             ]"
+    pct = max(0, min(100, int(round(remaining_percent))))
+    filled = int(round(pct * width / 100))
+    bar = "█" * filled + "░" * (width - filled)
+    if not color:
+        return f"[{bar}] {pct:>3}% left"
+    c_code = "\033[32m" if pct >= 30 else ("\033[33m" if pct >= 10 else "\033[31m")
+    return f"[{c_code}{bar}\033[0m] {pct:>3}% left"
+
+
+def collect_dashboard_rows(store, data, now, focus_profile=None):
+    binary = shutil.which(os.environ.get("CLAUDE_SWITCH_CLAUDE_BIN", "claude"))
+    binary = os.path.abspath(binary) if binary else None
+    rows = []
+    for name, profile in sorted(data["profiles"].items()):
+        if focus_profile and name != focus_profile:
+            continue
+        status = profile_status_summary(binary, store, name, profile)
+        logged_in = bool(status and status.get("loggedIn") and status.get("authMethod") == "claude.ai"
+                         and status.get("apiProvider", "firstParty") == "firstParty")
+        limits = saved_usage(store, name, profile, now) if logged_in else {}
+        fh = limits.get("five_hour")
+        sd = limits.get("seven_day")
+        fh_used = fh["used_percentage"] if fh else None
+        sd_used = sd["used_percentage"] if sd else None
+
+        if status is None:
+            readiness, badge_text, badge_color = "offline", "UNVERIFIED", "gray"
+        elif not logged_in:
+            readiness, badge_text, badge_color = "signed_out", "SIGNED OUT", "gray"
+        elif (fh_used is not None and fh_used >= 100) or (sd_used is not None and sd_used >= 100):
+            readiness, badge_text, badge_color = "rate_limited", "RATE LIMITED", "red"
+        elif (fh_used is not None and fh_used >= 80) or (sd_used is not None and sd_used >= 85):
+            readiness, badge_text, badge_color = "high_usage", "HIGH USAGE", "yellow"
+        else:
+            readiness, badge_text, badge_color = "ready", "READY", "green"
+
+        rows.append({
+            "profile": name,
+            "active": name == data["active"],
+            "loggedIn": logged_in,
+            "email": display(status.get("email")) if status and status.get("email") else None,
+            "subscriptionType": display(status.get("subscriptionType")) if status and status.get("subscriptionType") else None,
+            "plan_label": format_plan_label(status),
+            "readiness": readiness,
+            "badge_text": badge_text,
+            "badge_color": badge_color,
+            "rate_limits": limits,
+            "config_dir": str(config_directory(profile)),
+        })
+    return rows
+
+
+def recommend_profile(rows, now):
+    usable = [r for r in rows if r["readiness"] in ("ready", "high_usage")]
+    if usable:
+        def quota_key(row):
+            fh = row["rate_limits"].get("five_hour")
+            sd = row["rate_limits"].get("seven_day")
+            fh_rem = (100 - fh["used_percentage"]) if fh else 100
+            sd_rem = (100 - sd["used_percentage"]) if sd else 100
+            has_sample = 0 if (fh is not None or sd is not None) else 1
+            return (
+                0 if row["readiness"] == "ready" else 1,
+                -fh_rem,
+                -sd_rem,
+                has_sample,
+                0 if row["active"] else 1,
+                row["profile"],
+            )
+        best = sorted(usable, key=quota_key)[0]
+        fh = best["rate_limits"].get("five_hour")
+        sd = best["rate_limits"].get("seven_day")
+        if fh:
+            detail = f"{max(0, 100 - fh['used_percentage']):.0f}% 5h quota left"
+        elif sd:
+            detail = f"{max(0, 100 - sd['used_percentage']):.0f}% weekly quota left"
+        else:
+            detail = "ready"
+        return best["profile"], "quota", detail
+
+    limited = [r for r in rows if r["readiness"] == "rate_limited"]
+    if limited:
+        def reset_epoch(row):
+            fh = row["rate_limits"].get("five_hour")
+            sd = row["rate_limits"].get("seven_day")
+            candidates = [w["resets_at"] for w in (fh, sd) if w and w["used_percentage"] >= 100]
+            return max(candidates) if candidates else float("inf")
+        limited.sort(key=lambda r: (reset_epoch(r), 0 if r["active"] else 1, r["profile"]))
+        best = limited[0]
+        epoch = reset_epoch(best)
+        if epoch != float("inf"):
+            countdown = format_countdown(epoch, now)
+            reset_str = format_reset_time(epoch, now)
+            return best["profile"], "reset_time", f"resets {countdown}" + (f" at {reset_str}" if reset_str else "")
+    return None, None, None
+
+
+def render_dashboard_terminal(rows, active_profile, now, use_color=True):
+    c_bold = "\033[1m" if use_color else ""
+    c_green = "\033[32m" if use_color else ""
+    c_yellow = "\033[33m" if use_color else ""
+    c_red = "\033[31m" if use_color else ""
+    c_cyan = "\033[36m" if use_color else ""
+    c_dim = "\033[2m" if use_color else ""
+    c_reset = "\033[0m" if use_color else ""
+
+    ready_n = sum(1 for r in rows if r["readiness"] == "ready")
+    high_n = sum(1 for r in rows if r["readiness"] == "high_usage")
+    lim_n = sum(1 for r in rows if r["readiness"] == "rate_limited")
+    out_n = sum(1 for r in rows if r["readiness"] == "signed_out")
+    rec, reason, detail = recommend_profile(rows, now)
+
+    lines = [
+        f"{c_bold}{c_cyan}================================================================================{c_reset}",
+        f"{c_bold}  ⚡ CLAUDE-SWITCH DASHBOARD • REMAINING QUOTA & LIMITS STATUS{c_reset}",
+        f"{c_bold}{c_cyan}================================================================================{c_reset}",
+        f"  {c_bold}Active Profile :{c_reset} {c_green}{active_profile or 'None'}{c_reset}",
+        (f"  {c_bold}Readiness      :{c_reset} {c_green}{ready_n} ready{c_reset} • "
+         f"{c_yellow}{high_n} low quota{c_reset} • "
+         f"{c_red}{lim_n} exhausted{c_reset} • "
+         f"{c_dim}{out_n} signed out{c_reset}"),
+    ]
+    if rec:
+        if rec == active_profile:
+            lines.append(f"  {c_bold}Recommended    :{c_reset} Active profile {c_green}{c_bold}{rec}{c_reset} is optimal ({detail})")
+        elif reason == "reset_time":
+            lines.append(f"  {c_bold}Recommended    :{c_reset} Switch to {c_yellow}{c_bold}{rec}{c_reset} (all limited; {detail})")
+        else:
+            lines.append(f"  {c_bold}Recommended    :{c_reset} Switch to {c_green}{c_bold}{rec}{c_reset} ({detail})")
+    lines.append(f"{c_dim}--------------------------------------------------------------------------------{c_reset}")
+
+    if not rows:
+        lines.append("  No profiles registered.")
+    else:
+        for row in rows:
+            is_act = row["active"]
+            icon = f"{c_green}●{c_reset}" if is_act else f"{c_dim}○{c_reset}"
+            act_badge = f" {c_green}{c_bold}(ACTIVE){c_reset}" if is_act else ""
+            b_col = c_green if row["badge_color"] == "green" else c_yellow if row["badge_color"] == "yellow" else c_red if row["badge_color"] == "red" else c_dim
+            badge = f"[{b_col}{c_bold}{row['badge_text']}{c_reset}]"
+            lines.append(f"\n{icon} {c_bold}{row['profile']}{c_reset}{act_badge}  {badge}")
+            if row["loggedIn"]:
+                acct = row["email"] or "claude.ai"
+                lines.append(f"  Account      : {acct} {c_dim}({row['plan_label']}){c_reset}")
+                for key in ("five_hour", "seven_day"):
+                    win = row["rate_limits"].get(key)
+                    label = WINDOW_LABELS[key]
+                    if win:
+                        rem = max(0, 100 - win["used_percentage"])
+                        bar = render_progress_bar(rem, width=14, color=use_color)
+                        countdown = format_countdown(win["resets_at"], now)
+                        reset_clock = format_reset_time(win["resets_at"], now)
+                        age = max(0, now - win["observed_at"]) // 60
+                        resets = f"Resets {countdown}" + (f" ({reset_clock})" if reset_clock else "") + f" • sampled {age}m ago"
+                        lines.append(f"  {label:12} : {bar} ({win['used_percentage']:.0f}% used) • {resets}")
             else:
-                cells.append(f"{label} unknown")
-        marker = " (active)" if row["active"] else ""
-        print("  |  ".join([row["profile"] + marker, *cells]))
-    if not profiles:
-        print("No profiles registered.")
+                lines.append(f"  Account      : Not signed in {c_dim}(run: claude-switch login {row['profile']}){c_reset}")
+
+    lines.extend([
+        f"\n{c_dim}--------------------------------------------------------------------------------{c_reset}",
+        f"  {c_bold}Quick Actions :{c_reset}",
+        f"    Auto-rotate    : {c_cyan}claude-switch next{c_reset}",
+        f"    Switch profile : {c_cyan}claude-switch <profile>{c_reset}",
+        f"    Live watch     : {c_cyan}claude-switch dashboard --watch{c_reset}",
+        f"{c_bold}{c_cyan}================================================================================{c_reset}",
+    ])
+    return "\n".join(lines)
+
+
+def dashboard(store, data, args):
+    if args.watch:
+        use_color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
+        try:
+            while True:
+                fresh = store.read()
+                now = int(time.time())
+                rows = collect_dashboard_rows(store, fresh, now, args.profile)
+                if use_color:
+                    sys.stdout.write("\033[2J\033[H")
+                print(render_dashboard_terminal(rows, fresh["active"], now, use_color=use_color), flush=True)
+                time.sleep(max(1, args.interval))
+        except KeyboardInterrupt:
+            print("\nExiting watch mode.")
+            return 0
+
+    now = int(time.time())
+    rows = collect_dashboard_rows(store, data, now, args.profile)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    use_color = sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR")
+    print(render_dashboard_terminal(rows, data["active"], now, use_color=use_color))
+    return 0
+
+
+def auto_rotate(store, as_json=False):
+    data = store.read()
+    now = int(time.time())
+    rows = collect_dashboard_rows(store, data, now)
+    recommended, reason, detail = recommend_profile(rows, now)
+    active = data["active"]
+    if not recommended:
+        if as_json:
+            print(json.dumps({"success": False, "error": "No usable profiles available to rotate",
+                              "active_profile": active}, indent=2))
+            return 1
+        raise SwitchError("no usable profiles available to rotate (all profiles signed out or offline)")
+    if recommended == active:
+        if as_json:
+            print(json.dumps({"success": True, "switched": False, "active_profile": active,
+                              "reason": reason, "detail": detail}, indent=2))
+        elif reason == "reset_time":
+            print(f"claude-switch: all profiles are rate-limited; already on '{active}' ({detail})")
+        else:
+            print(f"claude-switch: already on best profile '{active}' ({detail})")
+        return 0
+    with store.edit() as editable:
+        name, profile = select(editable, recommended)
+        prepare_shared_profile_state(store, editable, name, profile)
+        editable["active"] = name
+    if as_json:
+        print(json.dumps({"success": True, "switched": True, "active_profile": recommended,
+                          "previous_profile": active, "reason": reason, "detail": detail}, indent=2))
+    elif reason == "reset_time":
+        print(f"All profiles rate-limited. Switched to Claude profile: {recommended} ({detail})")
+    else:
+        print(f"Switched to Claude profile: {recommended} ({detail})")
     return 0
 
 
@@ -563,22 +1111,35 @@ def parser_for_commands():
     source = add.add_mutually_exclusive_group()
     source.add_argument("--default", action="store_true", help="use plain Claude Code's ~/.claude login")
     source.add_argument("--config-dir", metavar="PATH", help="attach an existing config directory")
-    login = commands.add_parser("login", help="sign in to a named subscription")
-    login.add_argument("profile", type=profile_name)
-    login.add_argument("--email")
-    login.add_argument("--sso", action="store_true")
-    for command, description in (("logout", "sign out of a named profile"), ("use", "select a default profile")):
+    for auth_cmd in ("login", "auth"):
+        login = commands.add_parser(auth_cmd, help="sign in to a named subscription")
+        login.add_argument("profile", type=profile_name)
+        login.add_argument("--email", help="expected account email address")
+        login.add_argument("--expect-domain", metavar="DOMAIN", help="lock profile to an email domain")
+        login.add_argument("--sso", action="store_true")
+    for command, description in (
+        ("logout", "sign out of a named profile"),
+        ("use", "select an active profile"),
+        ("switch", "select an active profile"),
+        ("remove", "unregister a non-active profile"),
+    ):
         commands.add_parser(command, help=description).add_argument("profile", type=profile_name)
+    for rotate_cmd in ("next", "auto"):
+        rot = commands.add_parser(rotate_cmd, help="switch to the profile with highest remaining quota")
+        rot.add_argument("--json", action="store_true")
     for command, description in (
         ("status", "verify the subscription login"),
-        ("run", "launch Claude Code with optional arguments after --"),
+        ("run", "launch Claude Code with optional arguments"),
         ("resume", "search and resume local conversations from any registered profile"),
         ("usage-config", "print an opt-in status line configuration"),
     ):
         commands.add_parser(command, help=description).add_argument("profile", nargs="?", type=profile_name)
     commands.add_parser("list", help="list registered profiles")
     commands.add_parser("current", help="print the selected profile")
-    commands.choices["status"].add_argument("--json", action="store_true")
+    commands.add_parser("shell-init", help="emit shell wrapper for transparent claude execution")
+    status_parser = commands.choices["status"]
+    status_parser.add_argument("--json", action="store_true")
+    status_parser.add_argument("--dashboard", "-d", "--all", dest="dashboard", action="store_true")
     resume = commands.choices["resume"]
     resume.add_argument("--search", default="", metavar="TEXT")
     resume.add_argument("--cwd", metavar="PATH", help="override the original project directory")
@@ -588,32 +1149,57 @@ def parser_for_commands():
         output.add_argument(flag, action="store_true")
     commands.choices["usage-config"].add_argument("--chain", metavar="COMMAND", help="use this existing status line command")
     hook = commands.add_parser("statusline", help="process Claude Code status line data on stdin")
-    hook.add_argument("profile", type=profile_name)
+    hook.add_argument("profile", nargs="?", type=profile_name)
     hook.add_argument("--chain", metavar="COMMAND")
-    commands.add_parser("dashboard", help="show last recorded subscription usage").add_argument("--json", action="store_true")
+    for dash_cmd in ("dashboard", "home"):
+        dash = commands.add_parser(dash_cmd, help="show subscription status and quota dashboard")
+        dash.add_argument("profile", nargs="?", type=profile_name)
+        dash.add_argument("--json", action="store_true")
+        dash.add_argument("--watch", "-W", action="store_true")
+        dash.add_argument("--interval", type=int, default=5)
+        dash.add_argument("--no-color", action="store_true")
     return parser
 
 
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
+def normalize_argv(argv):
     native = []
+    if argv in (["help"],):
+        return ["--help"], native
+    if len(argv) >= 2 and argv[0] in ("switch", "use") and argv[1] in ("next", "auto"):
+        return ["next", *argv[2:]], native
+    if len(argv) == 1 and argv[0] not in COMMANDS and not argv[0].startswith("-") and valid_name(argv[0]):
+        return ["use", argv[0]], native
     if argv and argv[0] in ("run", "resume") and "--" in argv:
         index = argv.index("--")
-        argv, native = argv[:index], argv[index + 1:]
+        return argv[:index], argv[index + 1:]
+    if argv and argv[0] == "run" and len(argv) > 1 and argv[1] not in ("-h", "--help"):
+        if argv[1].startswith("-"):
+            return ["run"], argv[1:]
+        if len(argv) > 2 and valid_name(argv[1]):
+            return argv[:2], argv[2:]
+    return argv, native
+
+
+def main(argv=None):
+    argv, native = normalize_argv(list(sys.argv[1:] if argv is None else argv))
     args = parser_for_commands().parse_args(argv)
     store = Store()
     command = args.command
-    if command in ("login", "logout"):
+    if command == "shell-init":
+        print(SHELL_INIT)
+        return 0
+    if command in ("login", "auth", "logout"):
         return change_login(store, args)
+    if command == "remove":
+        return remove_profile(store, args.profile)
+    if command in ("next", "auto"):
+        return auto_rotate(store, as_json=args.json)
     if command == "add":
         store.add(args.profile, default=args.default, existing=args.config_dir)
         print(f"Registered {args.profile}.")
         return 0
-    if command == "use":
-        with store.edit() as data:
-            data["active"], _ = select(data, args.profile)
-        print(f"Selected {args.profile}.")
-        return 0
+    if command in ("use", "switch"):
+        return switch_profile(store, args.profile)
     if command == "resume":
         return resume_session(store, args, native)
     if command == "statusline":
@@ -622,15 +1208,29 @@ def main(argv=None):
         return usage_config(store, args)
     data = store.read()
     if command == "list":
+        binary = shutil.which(os.environ.get("CLAUDE_SWITCH_CLAUDE_BIN", "claude"))
+        binary = os.path.abspath(binary) if binary else None
         for name, profile in sorted(data["profiles"].items()):
             active = " (active)" if name == data["active"] else ""
-            print(f"{name}{active}\t{display(config_directory(profile))}")
+            status = profile_status_summary(binary, store, name, profile)
+            if status and status.get("loggedIn"):
+                email = display(status.get("email") or status.get("authMethod"))
+                tier = display(status.get("subscriptionType"))
+                acct = f"{email} ({tier})" if tier else email
+            elif status is not None:
+                acct = "(signed out)"
+            else:
+                acct = "(status unavailable)"
+            print(f"{name}{active}\t{acct}\t{display(config_directory(profile))}")
         return 0
     if command == "current":
         print(select(data, None)[0])
         return 0
-    if command == "dashboard":
-        return dashboard(store, data, args.json)
+    if command in ("dashboard", "home"):
+        return dashboard(store, data, args)
+    if command == "status" and args.dashboard:
+        dash_ns = argparse.Namespace(profile=args.profile, json=args.json, watch=False, interval=5, no_color=False)
+        return dashboard(store, data, dash_ns)
     name, profile = select(data, args.profile)
     if command == "status":
         binary = claude_binary()
@@ -641,9 +1241,9 @@ def main(argv=None):
         if args.json:
             print(json.dumps({key: status[key] for key in fields if key in status}, indent=2))
         else:
-            label = [display(status.get(key)) for key in ("email", "orgName", "organizationName", "subscriptionType")]
-            print("  ".join(dict.fromkeys(filter(None, [name, display(status["authMethod"]), *label]))))
-        require_subscription(name, status)
+            details = account_summary(status)
+            print("  ".join(dict.fromkeys(filter(None, [name, display(status["authMethod"]), details]))))
+        require_subscription(name, status, profile)
         return 0
     binary, env = prepare_launch(store, name, native)
     os.execve(binary, [binary, *native], env)

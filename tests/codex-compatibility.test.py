@@ -143,14 +143,12 @@ def main():
         central.mkdir(mode=0o700)
         (central / "config.toml").write_text(
             'model = "test-model"\nmodel_provider = "test_provider"\n'
+            'cli_auth_credentials_store = "file"\nchatgpt_base_url = "http://127.0.0.1:1"\n'
             '[features]\ncli_resume_account_check = true\n'
             '[model_providers.test_provider]\nname = "Test provider"\n'
             'base_url = "http://127.0.0.1:1/v1"\nwire_api = "responses"\n'
             'requires_openai_auth = true\n')
-        env = os.environ.copy()
-        for key in ("CODEX_HOME", "CODEX_SQLITE_HOME", "OPENAI_API_KEY", "CODEX_API_KEY",
-                    "CODEX_ACCESS_TOKEN", "OPENAI_IDENTITY_TOKEN_FILE", "OPENAI_FEDERATION_RULE_ID"):
-            env.pop(key, None)
+        env = {key: os.environ[key] for key in ("PATH", "TMPDIR") if key in os.environ}
         env.update(HOME=str(root), CODEX_SWITCH_CODEX_BIN=binary)
         profiles = ("personal", "work", "gig")
         credentials = {}

@@ -1,14 +1,56 @@
+# Local release archives and build output
 /codex-switch-windows-profiles*.zip
 /codex-switch-mac*
 /codex-switch-*.zip
 /codex-switch-*.tar.gz
+/dist/
+
+# Python and OS artifacts
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.venv/
 .DS_Store
-auth.json
-auth.json.*
+
+# Local CLI homes and profile state
 .codex/
 .codex-*/
+.claude/
+.claude-*/
+claude-switch/
+.codex-switch-*
+..codex-switch-*
+.quota-cache.json
+.quota-cache-*
+profiles.json
+profiles.lock
+
+# Credentials, local configuration, and credential backups
+auth.json
+auth.json.*
+.credentials.json
+.credentials.json.*
+.claude.json
+.claude.json.*
+settings.local.json
 .env
 .env.*
 !.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Conversation transcripts and databases copied outside a CLI home
+sessions/
+archived_sessions/
+thread-writer-locks/
+**/projects/*/*.jsonl
+rollout-*.jsonl
+history.jsonl
+session_index.jsonl
+transcription-history.jsonl
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*

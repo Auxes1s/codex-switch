@@ -1,12 +1,13 @@
 # ⚡ codex-switch
 
 [![Test](https://github.com/Auxes1s/codex-switch/actions/workflows/test.yml/badge.svg)](https://github.com/Auxes1s/codex-switch/actions/workflows/test.yml)
+[![Release](https://img.shields.io/github/v/release/Auxes1s/codex-switch)](https://github.com/Auxes1s/codex-switch/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue)](https://github.com/Auxes1s/codex-switch)
 [![Shell](https://img.shields.io/badge/shell-bash%20%7C%20zsh%20%7C%20fish%20%7C%20pwsh-blueviolet)](https://github.com/Auxes1s/codex-switch)
-[![Codex Verified](https://img.shields.io/badge/Codex%20CLI-0.169.0-success)](https://learn.chatgpt.com/docs/auth)
+[![Codex Verified](https://img.shields.io/badge/Codex%20CLI-0.179.0-success)](https://github.com/openai/codex/releases/tag/rust-v0.179.0)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> **Zero-token-copying profile manager and usage limits dashboard for OpenAI's Codex CLI.** Switch between personal, work, client, and side-gig ChatGPT accounts instantly—with shared session history, isolated credential caches, and an interactive rate limits dashboard & web homepage.
+Switch between ChatGPT accounts in the Codex CLI, resume local conversations across profiles, and compare rate limits in a terminal dashboard. Each profile keeps its own credentials.
 
 ---
 
@@ -41,7 +42,7 @@ When juggling multiple ChatGPT accounts (such as a personal subscription, an ent
 - 🔄 **Unified Sessions & History**: Session transcripts, conversation rollouts, and search indices are seamlessly shared via `~/.codex`, allowing any profile to view and resume sessions created by another.
 - 📊 **Real-Time Rate Limits Dashboard**: Inspect 5-hour and weekly window usage percentages, live reset countdowns, and available free reset credits across all accounts in a terminal view with visual progress bars.
 - ⚡ **Sub-Second Quota Caching**: Caches rate limit metrics with a 60-second TTL (`~/.codex/.quota-cache.json`) for instant (<50ms) status and dashboard queries without RPC overhead. Use `--refresh` to force fresh checks.
-- ⚡ **Smart Quota Rotation (`next` / `auto`)**: Automatically switches to the profile with the highest remaining quota during coding sessions—or the shortest time until reset if all profiles are rate-limited.
+- ⚡ **Smart Quota Rotation (`next` / `auto`)**: Selects the profile with the most remaining quota, or the shortest time until reset when all profiles are rate-limited.
 - 🤖 **Smart Profile Recommendation**: Automatically identifies which profile currently has the most available quota so you can switch before hitting rate limits.
 - 🛡️ **Enterprise Domain Guards (`--expect-domain`)**: Restricts profiles to specific email domains (e.g. `example.com`), preventing accidental logins into personal accounts on corporate profiles.
 - 🧼 **Ambient Credential Scrubbing**: Clears overriding environment variables (`OPENAI_API_KEY`, `CODEX_API_KEY`, `CODEX_ACCESS_TOKEN`, workload-identity variables) so launches always honor the selected profile.
@@ -66,13 +67,13 @@ Every copy becomes a competing refresh-token cache:
 ~/.codex-gig/auth.json        <-- Dedicated refresh-token cache
 ```
 
-Codex is launched with `CODEX_HOME=~/.codex-<profile>` and explicitly forced to `cli_auth_credentials_store="file"`. Tokens are **never copied**. Codex refreshes only the single file belonging to the active profile.
+Codex launches with `CODEX_HOME=~/.codex-<profile>` and `cli_auth_credentials_store="file"`. During normal use, it refreshes credentials in the selected profile's file.
 
 ---
 
 ## 🏗️ Architecture & State Sharing
 
-While credentials remain strictly isolated, your configuration, plugins, skills, session history, and runtime databases are shared from `~/.codex`:
+Each profile keeps its credentials in its own Codex home. Profiles share configuration, plugins, skills, and local conversations through `~/.codex`.
 
 ```mermaid
 flowchart TD
@@ -100,6 +101,8 @@ flowchart TD
     symW --> Shared
 ```
 
+Continuing a conversation under another account sends its saved context to that account. Keep workplace conversations within the accounts and workspaces authorized to handle them.
+
 ### Shared Resources Breakdown
 
 | Resource | Scope | Purpose |
@@ -125,6 +128,8 @@ When shared session state is first enabled, existing profile session files and S
 ## 🚀 Quick Start
 
 ### 1. Install `codex-switch`
+
+Install the native Codex CLI, then extract the [latest codex-switch release](https://github.com/Auxes1s/codex-switch/releases/latest) and run the installer from the extracted directory.
 
 **macOS / Linux:**
 ```sh
@@ -170,20 +175,21 @@ The POSIX installer can install the companion on its own.
 
 ```sh
 ./install.sh --claude
-claude-switch add personal --default
-claude-switch login second
-claude-switch status second
-claude-switch use second
-claude-switch run -- --model sonnet
+eval "$(claude-switch shell-init)"   # add to ~/.zshrc or ~/.bashrc so `claude` uses the active profile
+claude-switch add default --default
+claude-switch login work --email you@example.com
+claude-switch default                # or: claude-switch switch default / use default
+claude-switch dashboard              # or: claude-switch home
+claude-switch next                   # smart quota rotation (or: claude-switch auto)
+claude --model opus
 ```
 
-`add personal --default` registers the login used by plain `claude`. Use
-`claude-switch add work --config-dir "$HOME/.claude-work"` to register a directory
-you already use. To create a new profile, run `claude-switch login <profile>`
-and select the desired subscription in the browser. Claude stores and refreshes
-its own credentials for each directory. `status` shows the native login method
-and the account details Claude reports. `list` shows the registered directories.
-`run <profile> -- <arguments>` selects a subscription for one launch.
+`claude-switch` mirrors the `codex-switch` workflow for Claude Code:
+- `add default --default` registers `~/.claude` and shares its `settings.json`, `skills/`, `commands/`, `agents/`, `CLAUDE.md`, `projects/`, and `history.jsonl` with managed profiles while keeping credentials and `.claude.json` strictly isolated per profile.
+- `login <profile> [--email <address>] [--expect-domain <domain>]` (or `auth <profile>`) signs in through the browser. It signs the profile back out if the resulting account fails the configured email or domain check. A successful login selects the profile and reports duplicate accounts.
+- `claude-switch <profile>` (or `switch` / `use`) selects a profile. With `eval "$(claude-switch shell-init)"` in your shell config, ordinary `claude` commands use that profile.
+- `dashboard` / `home` (`--watch`, `--json`, `status --dashboard`) renders the visual quota and readiness dashboard; `next` / `auto` rotates to the profile with the highest remaining quota (or earliest reset time).
+- `list` shows each profile's active marker, account email, subscription tier, and configuration directory. `remove` unregisters a non-active profile and preserves local configuration and conversations.
 [Claude Code authentication](https://code.claude.com/docs/en/authentication#credential-management)
 
 ### Search and resume local conversations
@@ -210,9 +216,11 @@ ID. If a project moved, pass its new location with `--cwd <directory>`.
 
 Run `claude-switch usage-config <profile>` to generate a `statusLine` setting.
 Add that property to the profile's `settings.json` while keeping its other
-settings. The generated command forwards the original input and display to any
-existing user status line. Use `--chain '<command>'` if your display is defined
-in a project settings file, and install the generated setting at that scope.
+settings. The generated command records usage for the profile that launched
+each session, so one shared status line serves all profiles. It forwards the
+original input and display to any existing user status line. If your display
+is defined in a project settings file, use `--chain '<command>'` and install
+the generated setting at that scope.
 
 `claude-switch dashboard` shows the last recorded five-hour and weekly limits,
 including observation age and reset time. Samples come from responses in
@@ -254,8 +262,8 @@ Search and resume saved local conversations from every profile:
 
 ```sh
 codex-switch resume                         # Shared picker, using the active profile
-codex-switch resume work --search "B10"      # Find another profile's conversation
-codex-switch resume work --search "B10" --list
+codex-switch resume work --search "roadmap"  # Find another profile's conversation
+codex-switch resume work --search "roadmap" --list
 codex-switch resume work --json             # Read-only, scriptable shared list
 codex-switch resume work --last             # Most recently updated shared conversation
 ```
@@ -266,7 +274,7 @@ or `q` to cancel. Searching, listing and cancelling preserve the active profile;
 selecting a conversation runs it under the chosen profile. Noninteractive
 invocations print the matching list without starting Codex unless `--last` or
 an explicit conversation UUID is supplied. Native resume options can follow
-`--`, for example `codex-switch resume work --search B10 -- --model <model>`.
+`--`, for example `codex-switch resume work --search roadmap -- --model <model>`.
 
 With shell integration enabled, `codex resume`, `codex resume --all` and
 `codex resume --last` also use this shared picker or shared latest selection.
@@ -277,7 +285,8 @@ codex-switch run personal resume <conversation-uuid>
 codex-switch run work resume <conversation-uuid>
 ```
 
-Codex 0.169.0 [filters its native resume picker by the conversation's creator account](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/tui/src/resume_picker.rs#L2563).
+Codex filters its native resume picker by the conversation's creator account.
+[Codex 0.179.0 resume picker source](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/tui/src/resume_picker.rs)
 In the unwrapped native command, `resume --all` removes only the working-directory
 filter. The codex-switch picker queries `thread/list` with `currentAccountOnly:
 false` and resumes the selected UUID, preserving creator metadata. The picker
@@ -286,8 +295,10 @@ their native behavior. These changes apply to terminal launches through
 codex-switch; they do not patch the installed Codex application.
 
 The launcher sets `features.cli_resume_account_check=false` for its own launches
-so the [optional creator-account resume restriction](https://github.com/openai/codex/blob/rust-v0.169.0/codex-rs/app-server/src/request_processors/thread_resume_account.rs) cannot block this workflow.
-Creator metadata and transcript contents are preserved. POSIX launches also use
+to allow resuming shared local conversations. It preserves creator metadata and
+transcript contents. [Codex 0.179.0 account check source](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server/src/request_processors/thread_resume_account.rs)
+
+POSIX launches use
 `--no-daemon`, matching Windows profile runs, to keep runtime authentication in
 the selected profile's process. These settings apply to local saved history;
 cloud conversations and account-specific remote resources retain their service
@@ -559,19 +570,17 @@ The installer copies launcher scripts to `%LOCALAPPDATA%\Programs\codex-switch\b
 
 ---
 
-## Compatibility check (14 November 2026)
+## Compatibility
 
-Verified locally with Codex CLI **0.169.0**, released on 13 November in the [official release notes](https://github.com/openai/codex/releases/tag/rust-v0.169.0). Live `account/read` and `account/rateLimits/read` succeeded for all five configured profiles without changing the active selection or desktop credentials. Generated 0.169.0 JSON schemas confirm initialization, proactive-refresh, quota, and resume request shapes. The real-binary compatibility test verifies cross-account discovery, resume, and history loading for legacy and paginated conversations under three synthetic profiles, including when the new account check is enabled in shared configuration. It uses temporary homes and fake credentials, preserves creator metadata, and submits no model-generation request.
+The real-binary test verifies shared discovery, resume, and history loading for legacy and paginated conversations on Codex CLI **0.179.0**. It uses three synthetic profiles and checks that their credential files and conversation creator metadata stay intact. The dashboard and authentication diagnostics use synthetic app-server responses in the test suite. [Codex CLI 0.179.0 release](https://github.com/openai/codex/releases/tag/rust-v0.179.0)
 
-The implementation follows the official [credential storage documentation](https://learn.chatgpt.com/docs/auth) and [app-server initialization protocol](https://learn.chatgpt.com/docs/app-server). Dashboard queries wait for initialization and account refresh before reading quota, scrub ambient auth variables, use bounded timeouts, and exclude incomplete checks from automatic rotation. Multi-bucket rate limits (`rateLimitsByLimitId`), nullable quota window durations, and backend spend-control blocks are handled. Failed or incomplete checks are never cached to avoid poisoning subsequent queries, and cached success is discarded when credentials are absent or unsafe, including after logout.
+Dashboard queries wait for initialization and account refresh before reading quota. They clear ambient authentication variables, use bounded timeouts, and exclude incomplete checks from automatic rotation. The dashboard handles multi-bucket limits, nullable window durations, and backend spend controls. It discards cached results when the profile signs out or its credential file becomes unsafe. [Codex authentication](https://learn.chatgpt.com/docs/auth) · [App-server protocol](https://learn.chatgpt.com/docs/app-server)
 
-POSIX launches reject symlinked profile homes and symlinked or hardlinked credentials. Dashboard checks reject linked or non-regular credential files before reading them, including when quota is cached; on POSIX they also verify ownership and enforce modes 700/600. Quota cache temporary files are created privately and published atomically. Credential files and environment files are excluded from Git by default. Credentials remain plaintext on disk in the documented file storage mode; shared sessions and configuration remain readable across profiles.
+## Local data and Git
 
-Local POSIX and SQLite migration checks, 8 diagnostic tests, 30 dashboard tests, and 7 shared-conversation tests pass. Shared title search finds the same saved B10 conversation under all five live profiles without changing the active selection or credential files. Native Windows behavior remains covered by the CI configuration and was not executed on this Mac.
+Codex stores credentials in plaintext on disk in file storage mode. On POSIX, the launcher checks file ownership and rejects symlinked profile homes and linked credential files. Dashboard checks enforce private profile and credential permissions. The quota cache uses private temporary files and atomic writes.
 
-The shell's default `codex` can differ from `CODEX_SWITCH_CODEX_BIN`. This check
-used `/opt/homebrew/bin/codex` (0.169.0); the older `~/.local/bin/codex` (0.155.0)
-was not selected by codex-switch.
+Keep profile directories outside the checkout, including any custom `CLAUDE_SWITCH_STATE_DIR` or `--config-dir`. `.gitignore` covers standard CLI homes, credential files and backups, environment files, quota caches, transcripts, and SQLite databases. Review staged files before pushing. Dashboard output can include account emails and local paths.
 
 ## 🧪 Testing
 

@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   unix:
     strategy:
@@ -11,16 +14,25 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run POSIX, migration, diagnostics, and dashboard tests
         run: ./tests/codex-switch.test.sh
       - name: Run Claude Code companion tests
         run: python3 ./tests/claude-switch.test.py
+      - name: Verify Codex CLI 0.179.0 compatibility
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/codex-cli" --ignore-scripts --no-audit --no-fund @openai/codex@0.179.0
+          CODEX_SWITCH_TEST_CODEX_BIN="$RUNNER_TEMP/codex-cli/node_modules/.bin/codex" python3 ./tests/codex-compatibility.test.py
 
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Run tests with Windows PowerShell 5.1
         shell: powershell
         run: .\tests\codex-switch.test.ps1

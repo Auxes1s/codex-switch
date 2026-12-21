@@ -78,6 +78,57 @@ def main() -> int:
         assert (central / "auth.json").read_text(encoding="utf-8") == "central-auth\n"
         assert (profile / "auth.json").read_text(encoding="utf-8") == "profile-auth\n"
 
+    # Legacy profiles that already shared sessions/ via symlinks can index the same
+    # thread at the exact same timestamp under each profile's own rollout_path prefix.
+    with tempfile.TemporaryDirectory(prefix="codex-switch-shared-rollout-") as root_text:
+        root = Path(root_text)
+        central = root / ".codex"
+        personal = root / ".codex-personal"
+        work = root / ".codex-work_1"
+        other = root / ".codex-workX1"
+        for directory in (central, personal, work, other):
+            directory.mkdir()
+        create_state(central / "state_5.sqlite", [
+            ("central-shared", str(central / "sessions" / "central-shared.jsonl"), 100, "same title"),
+            ("other-profile", str(other / "sessions" / "other.jsonl"), 110, "other title"),
+            ("cross-profile", str(other / "sessions" / "cross.jsonl"), 120, "cross title"),
+        ])
+        create_state(personal / "state_5.sqlite", [
+            ("central-shared", str(personal / "sessions" / "central-shared.jsonl"), 100, "same title"),
+            ("two-profile", str(personal / "sessions" / "two-profile.jsonl"), 150, "shared title"),
+        ])
+        create_state(work / "state_5.sqlite", [
+            ("two-profile", str(work / "sessions" / "two-profile.jsonl"), 150, "shared title"),
+            ("cross-profile", str(work / "sessions" / "cross.jsonl"), 120, "cross title"),
+            ("work-only", str(work / "sessions" / "work-only.jsonl"), 160, "work title"),
+        ])
+
+        subprocess.run(
+            [sys.executable, str(helper), "--active-home", str(central)],
+            check=True,
+        )
+
+        # Retrying migration without the marker (e.g. after a later-DB failure) must stay idempotent.
+        marker = central / ".codex-switch-legacy-state" / "work_1" / "sqlite" / ".merged-v1"
+        marker.unlink()
+        subprocess.run(
+            [sys.executable, str(helper), "--active-home", str(central)],
+            check=True,
+        )
+
+        connection = sqlite3.connect(central / "state_5.sqlite")
+        rows = connection.execute(
+            "SELECT id, rollout_path, title FROM threads ORDER BY id"
+        ).fetchall()
+        connection.close()
+        assert rows == [
+            ("central-shared", str(central / "sessions" / "central-shared.jsonl"), "same title"),
+            ("cross-profile", str(other / "sessions" / "cross.jsonl"), "cross title"),
+            ("other-profile", str(other / "sessions" / "other.jsonl"), "other title"),
+            ("two-profile", str(central / "sessions" / "two-profile.jsonl"), "shared title"),
+            ("work-only", str(central / "sessions" / "work-only.jsonl"), "work title"),
+        ], rows
+
     # Codex 0.162 added agent_message_board_1.sqlite; legacy copies must merge too.
     with tempfile.TemporaryDirectory(prefix="codex-switch-board-") as root_text:
         root = Path(root_text)
@@ -123,7 +174,7 @@ def main() -> int:
                 fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
                 lock_handle.close()
 
-    for conflict in ("unkeyed", "unique", "equal_timestamp", "missing_table"):
+    for conflict in ("unkeyed", "unique", "equal_timestamp", "equal_timestamp_title", "missing_table"):
         with tempfile.TemporaryDirectory(prefix="codex-switch-conflict-") as root_text:
             root = Path(root_text)
             central = root / ".codex"
@@ -134,9 +185,10 @@ def main() -> int:
                 ("central", str(central / "sessions" / "central.jsonl"), 100, "same title"),
             ])
             create_state(profile / "state_5.sqlite", [
-                (("central" if conflict == "equal_timestamp" else "profile"),
-                 str(profile / "sessions" / "profile.jsonl"),
-                 (100 if conflict == "equal_timestamp" else 200), "same title"),
+                (("central" if conflict in ("equal_timestamp", "equal_timestamp_title") else "profile"),
+                 str(profile / "sessions" / ("central.jsonl" if conflict == "equal_timestamp_title" else "profile.jsonl")),
+                 (100 if conflict in ("equal_timestamp", "equal_timestamp_title") else 200),
+                 ("different title" if conflict == "equal_timestamp_title" else "same title")),
             ])
             if conflict == "unkeyed":
                 for path in (central / "state_5.sqlite", profile / "state_5.sqlite"):

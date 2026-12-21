@@ -33,7 +33,8 @@ from pathlib import Path
 import sys
 
 args = sys.argv[1:]
-directory = Path(os.environ["CLAUDE_CONFIG_DIR"])
+directory = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+directory.mkdir(parents=True, exist_ok=True)
 profile = os.environ["CLAUDE_SWITCH_PROFILE"]
 with open(os.environ["CLAUDE_SWITCH_TEST_EVENTS"], "a") as out:
     print(json.dumps({"args": args, "config": str(directory), "profile": profile, "cwd": os.getcwd(),
@@ -42,7 +43,9 @@ with open(os.environ["CLAUDE_SWITCH_TEST_EVENTS"], "a") as out:
 account = directory / "test-account.json"
 if args[:2] == ["auth", "login"]:
     assert "--claudeai" in args
-    account.write_text(json.dumps({"authMethod": "claude.ai", "email": profile + "@example.test"}))
+    chosen_email = (os.environ.get("CLAUDE_SWITCH_TEST_LOGIN_EMAIL")
+                    or (args[args.index("--email") + 1] if "--email" in args else profile + "@example.test"))
+    account.write_text(json.dumps({"authMethod": "claude.ai", "email": chosen_email, "subscriptionType": "max"}))
 elif args[:2] == ["auth", "logout"]:
     account.unlink(missing_ok=True)
 elif "auth" in args:
@@ -240,6 +243,121 @@ class ClaudeSwitchTests(unittest.TestCase):
         self.call("--claude", command=REPO / "install.sh", env=dict(self.env, CODEX_SWITCH_INSTALL_DIR=str(target)))
         self.assertTrue(os.access(target / "claude-switch", os.X_OK))
         self.assertIn("resume", self.call("--help", command=target / "claude-switch").stdout)
+
+    def test_shorthand_switching_shell_init_and_unseparated_run_flags(self):
+        self.call("login", "personal")
+        self.call("login", "second")
+        self.call("second")
+        self.assertEqual(self.call("current").stdout.strip(), "second")
+        self.call("switch", "personal")
+        self.assertEqual(self.call("current").stdout.strip(), "personal")
+        self.call("run", "--dangerously-skip-permissions")
+        self.assertEqual(self.requests()[-1]["profile"], "personal")
+        self.assertEqual(self.requests()[-1]["args"], ["--dangerously-skip-permissions"])
+        self.call("run", "second", "--dangerously-skip-permissions")
+        self.assertEqual(self.requests()[-1]["profile"], "second")
+        self.assertEqual(self.requests()[-1]["args"], ["--dangerously-skip-permissions"])
+        init_script = self.call("shell-init").stdout
+        self.assertIn("claude()", init_script)
+        shell_env = dict(self.env, PATH=f"{REPO / 'bin'}:{self.env.get('PATH', '')}")
+        wrapped = subprocess.run(
+            ["/bin/sh", "-c", f'{init_script}\nclaude --model opus'],
+            env=shell_env, cwd=self.root, capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(wrapped.returncode, 0, wrapped.stdout + wrapped.stderr)
+        self.assertEqual(self.requests()[-1]["profile"], "personal")
+        self.assertEqual(self.requests()[-1]["args"], ["--model", "opus"])
+
+    def test_login_email_mismatch_rolls_back_and_duplicate_account_warns(self):
+        self.call("login", "default-acct", "--email", "tor@example.test")
+        mismatch_env = dict(self.env, CLAUDE_SWITCH_TEST_LOGIN_EMAIL="tor@example.test")
+        failed = self.call("login", "marc", "--email", "marc@example.test", env=mismatch_env, capture_exit=1)
+        self.assertIn("instead of marc@example.test", failed.stderr)
+        listing = self.call("list").stdout
+        self.assertIn("default-acct (active)\ttor@example.test (max)", listing)
+        self.assertIn("marc\t(signed out)", listing)
+        dup = self.call("login", "dup", env=mismatch_env)
+        self.assertIn("warning: dup uses the same account (tor@example.test) as default-acct", dup.stderr)
+
+    def test_remove_cleans_up_or_preserves_saved_transcripts(self):
+        self.call("login", "active-one")
+        self.call("login", "empty-one")
+        self.call("login", "with-history")
+        self.call("add", "with-settings")
+        self.call("use", "active-one")
+        session_id, _ = self.transcript("with-history", "Saved research session")
+        settings = self.profile_directory("with-settings") / "settings.json"
+        settings.write_text('{"model": "sonnet"}')
+        refused = self.call("remove", "active-one", capture_exit=1)
+        self.assertIn("cannot remove active profile", refused.stderr)
+        self.call("remove", "empty-one")
+        self.assertFalse(self.profile_directory("empty-one").exists())
+        removed_hist = self.call("remove", "with-history")
+        self.assertIn("preserved local profile files", removed_hist.stdout)
+        self.assertTrue(self.profile_directory("with-history").is_dir())
+        resumed = json.loads(self.call("resume", "--search", session_id, "--json").stdout)
+        self.assertEqual([row["id"] for row in resumed["sessions"]], [session_id])
+        self.call("remove", "with-settings")
+        self.assertEqual(settings.read_text(), '{"model": "sonnet"}')
+
+    def test_removal_refuses_a_managed_directory_replaced_with_a_symlink(self):
+        self.call("add", "active")
+        self.call("add", "linked")
+        directory = self.profile_directory("linked")
+        directory.rmdir()
+        external = self.root / "external configuration"
+        external.mkdir()
+        keep = external / "notes.txt"
+        keep.write_text("keep this file")
+        directory.symlink_to(external)
+
+        refused = self.call("remove", "linked", capture_exit=1)
+        self.assertIn("managed profile path contains a symlink", refused.stderr)
+        self.assertIn("linked", self.registry()["profiles"])
+        self.assertEqual(keep.read_text(), "keep this file")
+        self.assertFalse(self.events.exists())
+
+    def test_auto_rotate_dashboard_domain_guard_and_shared_default_state(self):
+        fake_home = self.root / "fake-home"
+        default_claude = fake_home / ".claude"
+        (default_claude / "skills" / "demo-skill").mkdir(parents=True)
+        (default_claude / "settings.json").write_text(json.dumps({"model": "opus", "theme": "auto"}))
+        env = dict(self.env, HOME=str(fake_home))
+        self.call("add", "default", "--default", env=env)
+        self.call("auth", "default", "--email", "tor@example.test", env=env)
+        self.call("login", "marc", "--email", "marc@corp.example", "--expect-domain", "corp.example", env=env)
+        marc_dir = self.profile_directory("marc")
+        self.assertTrue((marc_dir / "skills").is_symlink())
+        self.assertTrue((marc_dir / "settings.json").is_symlink())
+        self.assertTrue((marc_dir / "projects").is_symlink())
+
+        # One status line in the shared settings records usage for both profiles.
+        now = int(time.time())
+        command = json.loads(self.call("usage-config", "default", env=env).stdout)["statusLine"]["command"]
+        executable, *args = shlex.split(command)
+        profiles = self.registry()["profiles"]
+        for name, used in (("default", 20), ("marc", 90)):
+            sl_env = dict(env, CLAUDE_SWITCH_PROFILE=name, CLAUDE_SWITCH_GENERATION=profiles[name]["generation"])
+            payload = json.dumps({"rate_limits": {"five_hour": {"used_percentage": used, "resets_at": now + 3600}}})
+            self.call(*args, command=executable, env=sl_env, input_text=payload)
+            self.assertTrue((self.state / "usage" / f"{name}.json").is_file())
+
+        dash_text = self.call("home", "--no-color", env=env).stdout
+        self.assertIn("CLAUDE-SWITCH DASHBOARD", dash_text)
+        self.assertIn("HIGH USAGE", dash_text)
+        rot = json.loads(self.call("next", "--json", env=env).stdout)
+        self.assertTrue(rot["switched"])
+        self.assertEqual(rot["active_profile"], "default")
+
+        # Domain mismatch rolls back login.
+        bad_env = dict(env, CLAUDE_SWITCH_TEST_LOGIN_EMAIL="wrong@gmail.com")
+        bad = self.call("login", "corp", "--expect-domain", "corp.example", env=bad_env, capture_exit=1)
+        self.assertIn("locked to @corp.example", bad.stderr)
+
+        # Removing a shared profile unlinks symlinks without harming ~/.claude.
+        self.call("remove", "marc", env=env)
+        self.assertTrue((default_claude / "skills" / "demo-skill").is_dir())
+        self.assertTrue((default_claude / "settings.json").is_file())
 
 
 if __name__ == "__main__":

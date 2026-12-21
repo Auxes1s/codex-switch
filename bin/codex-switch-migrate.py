@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import contextlib
 import os
 from pathlib import Path
@@ -30,13 +31,56 @@ SKIP_TABLES = {"_sqlx_migrations", "sqlite_sequence", "backfill_state",
                "rollout_migration_state", "rollout_migration_skipped_rollouts"}
 TIMESTAMP_COLUMNS = (
     "updated_at_ms", "updated_at", "updated_at_ordinal", "recency_at_ms", "generated_at",
-    "source_updated_at", "completed_at", "finished_at", "created_at_ms",
+    "source_updated_at", "completed_at_ms", "completed_at", "finished_at", "created_at_ms",
     "created_at", "started_at", "last_success_watermark", "rollout_ordinal",
 )
 
 
 def quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
+
+
+def home_prefixes(homes: list[Path]) -> list[str]:
+    prefixes: list[str] = []
+    seen: set[str] = set()
+    for home in homes:
+        candidates = [home]
+        with contextlib.suppress(OSError):
+            resolved = home.resolve()
+            if resolved != home:
+                candidates.append(resolved)
+        for candidate in candidates:
+            text = str(candidate)
+            if text not in seen:
+                seen.add(text)
+                prefixes.append(text)
+    prefixes.sort(key=len, reverse=True)
+    return prefixes
+
+
+def normalize_rollout_path(
+    value: object,
+    source_prefixes: list[str],
+    destination_prefix: str,
+) -> object:
+    if not isinstance(value, str):
+        return value
+    separators = (os.sep, os.altsep) if os.altsep else (os.sep,)
+    for source_prefix in source_prefixes:
+        if value == source_prefix:
+            return destination_prefix
+        for separator in separators:
+            if value.startswith(source_prefix + separator):
+                return destination_prefix + value[len(source_prefix):]
+        if os.name == "nt":
+            source_norm = os.path.normcase(os.path.normpath(source_prefix)).rstrip("\\/")
+            value_norm = os.path.normcase(os.path.normpath(value))
+            if value_norm == source_norm:
+                return destination_prefix
+            if value_norm.startswith(source_norm + os.sep):
+                relative = os.path.normpath(value)[len(source_norm):]
+                return destination_prefix.rstrip("\\/") + relative
+    return value
 
 
 @contextlib.contextmanager
@@ -117,7 +161,12 @@ def merge_logs(destination: sqlite3.Connection, source: sqlite3.Connection) -> N
             seen.add(tuple(row))
 
 
-def merge_table(destination: sqlite3.Connection, source: sqlite3.Connection, table: str) -> None:
+def merge_table(
+    destination: sqlite3.Connection,
+    source: sqlite3.Connection,
+    table: str,
+    column_normalizers: dict[str, Callable[[object], object]] | None = None,
+) -> None:
     destination_columns = columns(destination, table)
     source_columns = columns(source, table)
     if any(name not in destination_columns for name in source_columns):
@@ -132,6 +181,7 @@ def merge_table(destination: sqlite3.Connection, source: sqlite3.Connection, tab
             raise RuntimeError(f"cannot safely merge rows without a shared primary key in table {table}")
         return
 
+    normalizers = column_normalizers or {}
     destination.row_factory = sqlite3.Row
     source.row_factory = sqlite3.Row
     names_sql = ",".join(map(quote, source_columns))
@@ -145,26 +195,34 @@ def merge_table(destination: sqlite3.Connection, source: sqlite3.Connection, tab
         + " WHERE " + where
     )
     for source_row in source.execute(f"SELECT {names_sql} FROM {quote(table)}"):
-        key_values = [source_row[name] for name in keys]
+        source_values = {
+            name: normalizers[name](source_row[name]) if name in normalizers else source_row[name]
+            for name in source_columns
+        }
+        key_values = [source_values[name] for name in keys]
         current = destination.execute(
             f"SELECT {names_sql} FROM {quote(table)} WHERE {where}", key_values
         ).fetchone()
         if current is None:
             try:
-                destination.execute(insert, [source_row[name] for name in source_columns])
+                destination.execute(insert, [source_values[name] for name in source_columns])
             except sqlite3.IntegrityError as exc:
                 raise RuntimeError(f"conflicting unique key in table {table}") from exc
         elif row_timestamp(source_row, source_columns) > row_timestamp(current, source_columns):
             try:
                 destination.execute(
                     update,
-                    [source_row[name] for name in update_names] + key_values,
+                    [source_values[name] for name in update_names] + key_values,
                 )
             except sqlite3.IntegrityError as exc:
                 raise RuntimeError(f"conflicting update in table {table}") from exc
-        elif (row_timestamp(source_row, source_columns) == row_timestamp(current, source_columns)
-              and any(source_row[name] != current[name] for name in source_columns)):
-            raise RuntimeError(f"rows conflict at the same timestamp in table {table}")
+        elif row_timestamp(source_row, source_columns) == row_timestamp(current, source_columns):
+            current_values = {
+                name: normalizers[name](current[name]) if name in normalizers else current[name]
+                for name in source_columns
+            }
+            if any(source_values[name] != current_values[name] for name in source_columns):
+                raise RuntimeError(f"rows conflict at the same timestamp in table {table}")
 
 
 def backup_database(source_path: Path, backup_path: Path) -> None:
@@ -186,8 +244,13 @@ def backup_database(source_path: Path, backup_path: Path) -> None:
         os.chmod(backup_path, 0o600)
 
 
-def merge_database(source_path: Path, destination_path: Path, active_home: Path,
-                   profile_home: Path) -> None:
+def merge_database(
+    source_path: Path,
+    destination_path: Path,
+    active_home: Path,
+    profile_home: Path,
+    profile_homes: list[Path] | None = None,
+) -> None:
     if not destination_path.exists():
         backup_database(source_path, destination_path)
 
@@ -196,6 +259,8 @@ def merge_database(source_path: Path, destination_path: Path, active_home: Path,
     try:
         destination.execute("PRAGMA foreign_keys=OFF")
         destination.execute("PRAGMA busy_timeout=30000")
+        destination_prefix = str(active_home)
+        compare_prefixes = home_prefixes([active_home, profile_home, *(profile_homes or [])])
         # Codex adds columns between releases. Merge shared columns into the
         # newer destination schema while preserving its migration ledger.
         with destination:
@@ -210,17 +275,30 @@ def merge_database(source_path: Path, destination_path: Path, active_home: Path,
                 if table == "logs":
                     merge_logs(destination, source)
                 else:
-                    merge_table(destination, source, table)
+                    normalizers = None
+                    if source_path.name == "state_5.sqlite" and table == "threads":
+                        normalizers = {
+                            "rollout_path": lambda value: normalize_rollout_path(
+                                value, compare_prefixes, destination_prefix
+                            )
+                        }
+                    merge_table(destination, source, table, normalizers)
 
             if source_path.name == "state_5.sqlite" and "threads" in destination_tables:
-                source_prefix = str(profile_home)
-                destination_prefix = str(active_home)
-                destination.execute(
-                    "UPDATE threads SET rollout_path = ? || substr(rollout_path, ?) "
-                    "WHERE rollout_path = ? OR rollout_path LIKE ?",
-                    (destination_prefix, len(source_prefix) + 1,
-                     source_prefix, source_prefix + os.sep + "%"),
-                )
+                thread_columns = set(columns(destination, "threads"))
+                if "id" in thread_columns and "rollout_path" in thread_columns:
+                    rewrite_prefixes = home_prefixes([profile_home])
+                    for thread_id, rollout_path in destination.execute(
+                        "SELECT id, rollout_path FROM threads"
+                    ).fetchall():
+                        normalized = normalize_rollout_path(
+                            rollout_path, rewrite_prefixes, destination_prefix
+                        )
+                        if normalized != rollout_path:
+                            destination.execute(
+                                "UPDATE threads SET rollout_path = ? WHERE id = ?",
+                                (normalized, thread_id),
+                            )
                 if "backfill_state" in destination_tables:
                     destination.execute("DELETE FROM backfill_state")
                 if "rollout_migration_state" in destination_tables:
@@ -273,7 +351,11 @@ def assert_no_active_thread_writers(homes: list[Path]) -> None:
             handle.close()
 
 
-def migrate_profile(active_home: Path, profile_home: Path) -> None:
+def migrate_profile(
+    active_home: Path,
+    profile_home: Path,
+    profile_homes: list[Path] | None = None,
+) -> None:
     profile_name = profile_home.name[len(active_home.name) + 1:]
     backup_root = active_home / ".codex-switch-legacy-state" / profile_name / "sqlite"
     marker = backup_root / ".merged-v1"
@@ -287,7 +369,13 @@ def migrate_profile(active_home: Path, profile_home: Path) -> None:
             backup_database(active_home / name, central_backup_root / name)
         backup_database(profile_home / name, backup_root / name)
     for name in sources:
-        merge_database(profile_home / name, active_home / name, active_home, profile_home)
+        merge_database(
+            profile_home / name,
+            active_home / name,
+            active_home,
+            profile_home,
+            profile_homes,
+        )
     marker.write_text("merged into shared CODEX_SQLITE_HOME\n", encoding="utf-8")
     with contextlib.suppress(OSError):
         os.chmod(marker, 0o600)
@@ -304,7 +392,7 @@ def main() -> int:
             profiles = profile_directories(active_home)
             assert_no_active_thread_writers([active_home] + profiles)
             for profile_home in profiles:
-                migrate_profile(active_home, profile_home)
+                migrate_profile(active_home, profile_home, profiles)
     except (OSError, sqlite3.Error, RuntimeError) as exc:
         print(f"codex-switch: could not merge legacy SQLite state: {exc}", file=sys.stderr)
         return 1

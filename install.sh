@@ -46,7 +46,5 @@ for installed_name do
 done
 
 printf 'Installed %s to %s\n' "$installed_name" "${install_dir}/${installed_name}"
-if [ "$installed_name" = codex-switch ]; then
-    printf '%s\n' 'For transparent profile routing, add this to your shell config:'
-    printf '%s\n' '  eval "$(codex-switch shell-init)"'
-fi
+printf 'Add this line to your shell config to route commands through %s.\n' "$installed_name"
+printf '  eval "$(%s shell-init)"\n' "$installed_name"
