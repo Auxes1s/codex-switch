@@ -80,13 +80,20 @@ offer_fix() {
     [ "$fix_exit" -eq 199 ] || exit "$fix_exit"
 }
 
+# The accounts to choose from, for messages such as "logout requires exactly one profile: gig, work".
+account_list() {
+    account_names=$(list_profile_names | cut -f1 | tr '\n' ' ' | sed 's/ *$//; s/ /, /g')
+    [ -z "$account_names" ] || printf ': %s' "$account_names"
+}
+
 # Print what a mistyped name probably meant, such as " Did you mean work?"
 suggest() {
     run_menu_helper suggest "$@" 2>/dev/null || :
 }
 
 require_profile_name() {
-    valid_profile_name "$1" || fail "invalid profile name: $1" 64
+    valid_profile_name "$1" ||
+        fail "invalid profile name: $1 (use letters, numbers, dots, underscores or hyphens, and no command name)" 64
 }
 
 # Arguments: a profile directory, its name, and the original command.
@@ -531,7 +538,7 @@ command_name=${1-__menu}
 case $command_name in
     switch)
         [ "$#" -ne 1 ] || offer_fix no-name '' "$1"
-        [ "$#" -eq 2 ] || fail "${command_name} requires exactly one profile" 64
+        [ "$#" -eq 2 ] || fail "${command_name} requires exactly one profile$(account_list)" 64
         if [ "$2" = "auto" ] || [ "$2" = "next" ]; then
             command_name=next
         else
@@ -540,13 +547,13 @@ case $command_name in
         fi
         ;;
     add|logout|remove)
-        [ "$#" -eq 2 ] || fail "${command_name} requires exactly one profile" 64
+        [ "$#" -eq 2 ] || fail "${command_name} requires exactly one profile$([ "$command_name" = add ] || account_list)" 64
         profile=$2
         require_profile_name "$profile"
         ;;
     auth|login)
         [ "$#" -ne 1 ] || offer_fix no-name '' "$1"
-        [ "$#" -ge 2 ] || fail "${command_name} requires a profile" 64
+        [ "$#" -ge 2 ] || fail "${command_name} requires a profile$(account_list)" 64
         profile=$2
         require_profile_name "$profile"
         ;;
@@ -589,7 +596,7 @@ case $command_name in
         print_completions "$@"
         ;;
     current)
-        [ -n "$active_profile" ] || fail 'no active profile'
+        [ -n "$active_profile" ] || fail 'no active profile; select one with: codex-switch <profile>'
         printf '%s\n' "$active_profile"
         ;;
     shell-init)

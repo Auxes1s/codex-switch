@@ -167,6 +167,8 @@ function global:codex { throw 'selected shell function instead of external Codex
     Assert-Equal 'menu' (First-Line (Join-Path $testHome '.codex-switch-active')) "an account called menu could not be selected: $($result.Stderr)"
     [void] (Invoke-Switch $testHome @('personal'))
     [void] (Invoke-Switch $testHome @('remove','menu'))
+    $result = Invoke-Switch $testHome @('remove')
+    Assert-True ($result.ExitCode -eq 64 -and $result.Stderr -match 'requires exactly one profile: .*personal') "remove without a name did not list the accounts: $($result.Stderr)"
     foreach ($nameless in @('switch','login')) {
         $result = Invoke-Switch $testHome @($nameless)
         Assert-True ($result.ExitCode -eq 64 -and $result.Stderr -match 'profile') "$nameless without a name: $($result.ExitCode) $($result.Stderr)"

@@ -415,7 +415,7 @@ def native_environment(store, name, profile, *, preserve_auth_env=False):
 def claude_binary():
     binary = shutil.which(os.environ.get("CLAUDE_SWITCH_CLAUDE_BIN", "claude"))
     if not binary:
-        raise SwitchError("Claude Code executable not found")
+        raise SwitchError("Claude Code executable not found. Install Claude Code, or set CLAUDE_SWITCH_CLAUDE_BIN to its path.")
     return os.path.abspath(binary)
 
 
@@ -556,7 +556,7 @@ def change_login(store, args, *, activate=True):
                     profile["expect_domain"] = args.expect_domain.strip().lstrip("@").casefold()
             status = auth_status(binary, env, profile)
             if not status["loggedIn"]:
-                raise SwitchError(f"{name} is still signed out after login.")
+                raise SwitchError(f"{name} is still signed out after login. Try again with: claude-switch login {name}")
             try:
                 if getattr(args, "claudeai", False):
                     require_subscription(name, status, profile)
@@ -875,7 +875,7 @@ def check_resume_arguments(native):
 def launch_session(store, name, session, native, directory, fork=False):
     path = Path(session["path"])
     if not path.is_file():
-        raise SwitchError("the transcript is no longer available")
+        raise SwitchError("the transcript is no longer available. Choose another with: claude-switch resume")
     ui = load_ui()
     resume = ["--resume", str(path)]
     binary, env = prepare_launch(store, name, [*resume, *native], directory)
@@ -1531,7 +1531,8 @@ def auto_rotate(store, as_json=False):
             print(json.dumps({"success": False, "error": "No usable profiles available to rotate",
                               "active_profile": active}, indent=2))
             return 1
-        raise SwitchError("no usable profiles available to rotate (all profiles signed out or offline)")
+        raise SwitchError("no usable profiles available to rotate (all profiles signed out or offline). "
+                          "Sign in with: claude-switch login <profile>")
     if recommended == active:
         if as_json:
             print(json.dumps({"success": True, "switched": False, "active_profile": active,
@@ -1847,6 +1848,9 @@ def run_command(store, argv):
             raise UnknownCommand(argv[0])
         if not valid_name(argv[0]):
             raise UnknownProfile(argv[0], profiles)
+    if argv in (["login"], ["auth"], ["logout"], ["switch"], ["use"], ["remove"]):
+        names = sorted(store.read()["profiles"])
+        raise SwitchError(f"{argv[0]} requires a profile" + (f": {', '.join(names)}" if names else ". Add one with: claude-switch login <profile>"))
     argv, native = normalize_argv(argv)
     args = parser_for_commands().parse_args(argv)
     command = args.command

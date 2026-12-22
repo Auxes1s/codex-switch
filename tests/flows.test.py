@@ -508,6 +508,17 @@ class Flows:
                 self.assertNotRegex(output, r"\[Y/n\]|Enter a number|\x1b\[")
         self.assertEqual((self.active(), self.launches()), ("work", []))
 
+    def test_errors_say_what_to_do_next(self):
+        self.accounts("personal", "work", active="work")
+        for command in ("remove", "logout", "switch", "login"):
+            result = self.script(command, status=None)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(f"{command} requires", result.stderr)
+            self.assertIn("personal, work", result.stderr)
+        self.assertIn("letters, numbers", self.script("add", "a b", status=None).stderr + self.script("login", "a b", status=None).stderr)
+        self.forget_active()
+        self.assertIn(f"{self.command} <profile>", self.script("current", status=None).stderr)
+
     def test_completion_suggests_commands_accounts_and_options(self):
         self.accounts("personal", "work")
         first = dict(line.split("\t") for line in self.script("__complete", "").stdout.splitlines())
@@ -704,6 +715,11 @@ class ClaudeFlows(Flows, unittest.TestCase):
         _, path = self.box.claude_conversation("Fix checkout rounding", self.project, 400, account="work", limit="five_hour", resets=-60)
         self.script("continue")
         self.assert_launched("work", str(path))
+
+    def test_without_claude_code_says_how_to_go_on(self):
+        self.accounts("work")
+        result = self.script("status", status=None, CLAUDE_SWITCH_CLAUDE_BIN=str(self.box.root / "missing"))
+        self.assertIn("Install Claude Code, or set CLAUDE_SWITCH_CLAUDE_BIN", result.stderr)
 
     def test_a_newer_reading_overrules_an_older_limit(self):
         self.accounts("personal", "work", active="work")

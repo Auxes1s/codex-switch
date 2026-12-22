@@ -102,7 +102,14 @@ function Get-Suggestion([string[]] $SuggestArguments) {
 }
 
 function Assert-ProfileName([string] $Name) {
-    if (-not (Test-ValidProfileName $Name)) { Stop-WithError "invalid profile name: $Name" 64 }
+    if (-not (Test-ValidProfileName $Name)) { Stop-WithError "invalid profile name: $Name (use letters, numbers, dots, underscores or hyphens, and no command name)" 64 }
+}
+
+# The accounts to choose from, for messages such as "logout requires exactly one profile: gig, work".
+function Get-AccountList {
+    $names = @(Get-ProfileDirectories | ForEach-Object { $_.Name.Substring((Split-Path -Leaf $script:ActiveHome).Length + 1) })
+    if ($names.Count) { return ': ' + ($names -join ', ') }
+    return ''
 }
 
 function Test-UsableAuth([string] $Path) {
@@ -623,10 +630,10 @@ try {
     }
     if ($arguments.Count -eq 1 -and @('switch','auth','login') -contains $command) { Invoke-Fix 'no-name' '-' $arguments }
     if (@('add','logout','remove','switch') -contains $command) {
-        if ($arguments.Count -ne 2) { Stop-WithError "$command requires exactly one profile" 64 }
+        if ($arguments.Count -ne 2) { Stop-WithError "$command requires exactly one profile$(if ($command -ne 'add') { Get-AccountList })" 64 }
         $profile = $arguments[1]; Assert-ProfileName $profile
     } elseif (@('auth','login') -contains $command) {
-        if ($arguments.Count -lt 2) { Stop-WithError "$command requires a profile" 64 }
+        if ($arguments.Count -lt 2) { Stop-WithError "$command requires a profile$(Get-AccountList)" 64 }
         $profile = $arguments[1]; Assert-ProfileName $profile
     } elseif (@('current','list','shell-init') -contains $command) {
         if ($arguments.Count -ne 1) { Stop-WithError "$command does not accept arguments" 64 }
@@ -658,7 +665,7 @@ try {
             exit $script:HelperExitCode
         }
         '__complete' { Write-Completions @($arguments | Select-Object -Skip 1); break }
-        'current' { if (-not $script:ActiveProfile) { Stop-WithError 'no active profile' }; $script:ActiveProfile; break }
+        'current' { if (-not $script:ActiveProfile) { Stop-WithError 'no active profile; select one with: codex-switch <profile>' }; $script:ActiveProfile; break }
         'shell-init' {
             $launcher = (Join-Path $PSScriptRoot 'codex-switch.ps1').Replace("'", "''")
             "function global:codex { & '$launcher' run '--' @args }"
