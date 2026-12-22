@@ -704,6 +704,7 @@ python .\tests\migration.test.py
 python .\tests\dashboard.test.py
 python .\tests\resume.test.py
 python .\tests\menu.test.py
+python .\tests\windows-console.test.py   # The menu with real key presses, in a Windows pseudo console
 ```
 
 ---

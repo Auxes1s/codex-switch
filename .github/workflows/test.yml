@@ -25,11 +25,13 @@ jobs:
         run: python3 ./tests/flows.test.py
       - name: Run installer tests
         run: python3 ./tests/install.test.py
-      - name: Verify Codex CLI 0.179.0 compatibility
+      - name: Verify Codex CLI 0.179.0 and Claude Code 2.1.353 compatibility
         if: matrix.os == 'ubuntu-latest'
         run: |
           npm install --prefix "$RUNNER_TEMP/codex-cli" --ignore-scripts --no-audit --no-fund @openai/codex@0.179.0
+          npm install --prefix "$RUNNER_TEMP/claude-code" --no-audit --no-fund @anthropic-ai/claude-code@2.1.353
           export CODEX_SWITCH_TEST_CODEX_BIN="$RUNNER_TEMP/codex-cli/node_modules/.bin/codex"
+          export CLAUDE_SWITCH_TEST_CLAUDE_BIN="$RUNNER_TEMP/claude-code/node_modules/.bin/claude"
           python3 ./tests/codex-compatibility.test.py
           python3 ./tests/real-programs.test.py
 
@@ -57,6 +59,9 @@ jobs:
       - name: Run menu and account tests
         shell: pwsh
         run: python ./tests/menu.test.py
+      - name: Run the menu in a Windows console
+        shell: pwsh
+        run: python ./tests/windows-console.test.py
       - name: Verify user PATH installation
         shell: powershell
         run: |
