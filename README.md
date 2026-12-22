@@ -24,7 +24,7 @@ Active account: work
   Quit
 ```
 
-[Terminal transcripts of every flow](docs/terminal-transcripts.md)
+[Terminal transcripts of every flow](docs/terminal-transcripts.md) · [in a Windows console](docs/windows-console-transcripts.md)
 
 ---
 

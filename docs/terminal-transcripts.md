@@ -9,7 +9,8 @@ The commands are the ones in this repository. In sections 1 to 6, the accounts, 
 are synthetic, and small stand-ins take the place of Codex and Claude Code: lines in `[brackets]` show how
 they were started, and "Press Enter to finish in the browser" takes the place of a browser login. The same
 flows are checked by [`tests/flows.test.py`](../tests/flows.test.py) and
-[`tests/install.test.py`](../tests/install.test.py).
+[`tests/install.test.py`](../tests/install.test.py). For codex-switch in a Windows console, see
+[windows-console-transcripts.md](windows-console-transcripts.md).
 
 ## 1. The menu
 
