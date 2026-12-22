@@ -157,7 +157,7 @@ class CodexTests(unittest.TestCase):
         now = time.time()
         return [dashboard.normalize_profile_data(name, {"status": "ok", "email": name + "@example.com", "rate_limits": {
             "ordinaryUsageAllowed": None not in values and max(values, default=0) < 100, "rateLimits": {
-                key: {"usedPercent": value, "windowDurationMins": minutes, "resetsAt": now + 7800}
+                key: {"usedPercent": value, "windowDurationMins": minutes, "resetsAt": now + 7770}  # 2h 9m 30s
                 for key, value, minutes in zip(("primary", "secondary"), values, (300, 10080))}}}, "work", str(self.root), now)
                 for name, values in used.items()]
 
