@@ -40,7 +40,7 @@ def browser_login():
         print("(stand-in) Press Enter to finish in the browser, or Ctrl-C to cancel. ", end="", flush=True)
         try:
             # Python can miss a Ctrl-C that arrives just before a read without a time limit.
-            while not select.select([sys.stdin], [], [], 0.1)[0]:
+            while os.name != "nt" and not select.select([sys.stdin], [], [], 0.1)[0]:
                 pass
             finished = sys.stdin.readline()
         except KeyboardInterrupt:

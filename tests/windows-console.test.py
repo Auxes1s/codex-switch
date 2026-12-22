@@ -72,6 +72,7 @@ class Console:
 
         self.command = [str(part) for part in command]
         self.screen, self.raw, self.status, self.lock = Screen(rows, columns), "", None, threading.Lock()
+        self.seen, self.parts = [], []  # For the transcript.
         input_read, self.input_write, self.output_read, output_write = (wintypes.HANDLE() for _ in range(4))
         self.check(kernel32.CreatePipe(ctypes.byref(input_read), ctypes.byref(self.input_write), None, 0))
         self.check(kernel32.CreatePipe(ctypes.byref(self.output_read), ctypes.byref(output_write), None, 0))
@@ -121,6 +122,8 @@ class Console:
         return self
 
     def __exit__(self, *error):
+        self.note()
+        TRANSCRIPT.append((self.command, "\n".join(part for part in self.parts if part).strip("\n")))
         if self.status is None:
             self.kernel32.TerminateProcess(self.process.hProcess, 1)
         self.kernel32.ClosePseudoConsole(self.console)
@@ -145,6 +148,34 @@ class Console:
             self.write(KEYS.get(key, key))
             time.sleep(0.15)
 
+    def row(self):
+        """The row under the pointer of the newest menu."""
+        return next((line[2:] for line in reversed(self.text().splitlines()) if line.startswith("> ")), "")
+
+    def select(self, label):
+        """Move the pointer to a row with the arrow keys and choose it, noting this in the transcript."""
+        self.wait_for(label, "esc ")
+        self.note(f"chooses “{label}”")
+        for _ in range(30):
+            row = self.row()
+            if label in row:
+                self.press("enter")
+                return
+            self.press("down")
+            deadline = time.monotonic() + 5
+            while self.row() in ("", row) and time.monotonic() < deadline:
+                time.sleep(0.05)
+        raise AssertionError(f"the pointer never reached {label!r}. Screen:\n{self.text()}")
+
+    def note(self, action=None):
+        """Add what is new on the screen, and what the person does next, to the transcript."""
+        lines = [line.rstrip() for line in self.text().splitlines()]
+        new = lines[len(os.path.commonprefix([lines, self.seen])):]
+        self.seen = lines
+        self.parts.append("\n".join(new).strip("\n"))
+        if action:
+            self.parts.append(f"\n» {action}\n")
+
     def finish(self, timeout=60):
         if self.kernel32.WaitForSingleObject(self.process.hProcess, int(timeout * 1000)):
             raise AssertionError(f"{self.command} did not exit. Screen:\n{self.text()}")
@@ -153,6 +184,18 @@ class Console:
         time.sleep(0.5)  # Let the last output arrive.
         self.status = code.value
         return self.status
+
+
+TRANSCRIPT = []  # (command, screens) of each session, printed when the tests end.
+
+
+def tearDownModule():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    print("\n##### Transcript of the Windows console sessions")
+    for command, screens in TRANSCRIPT:
+        shown = " ".join(Path(part).name if index == 0 else part for index, part in enumerate(command)
+                         if index == 0 or index > command.index("-File") + 1)
+        print(f"\n```text\n> {shown}\n{screens}\n```")
 
 
 def token(**claims):
@@ -191,6 +234,7 @@ class WindowsConsoleTests(unittest.TestCase):
             "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PATHEXT", "COMSPEC", "PROGRAMFILES", "PROGRAMDATA", "SYSTEMDRIVE",
             "APPDATA", "LOCALAPPDATA", "PSMODULEPATH", "USERNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
         self.env.update(PATH=path, CODEX_HOME=str(self.central), SANDBOX=str(root), CODEX_SWITCH_CODEX_BIN=str(root / "codex.cmd"),
+                        LOCALAPPDATA=str(root / "appdata"),
                         PYTHONIOENCODING="utf-8", POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
 
     def shells(self):
@@ -217,16 +261,47 @@ class WindowsConsoleTests(unittest.TestCase):
             with self.subTest(shell=shell):
                 (self.central / ".codex-switch-active").write_text("work\n")
                 with self.console(shell) as screen:
-                    screen.wait_for("Active account: work", "Resume a conversation", "Check quota")
+                    screen.wait_for("Active account: work", "Resume a conversation", "Check quota", "esc quit")
+                    screen.note("presses Down, Down, Up, Up and Enter")
                     screen.press("down", "down", "up", "up", "enter")  # Back on "Switch account".
                     screen.wait_for("personal@example.com", "5h 95% left")
-                    screen.press("enter")
-                    screen.wait_for("Open Codex as personal?")
-                    screen.press("enter")
+                    screen.select("personal")
+                    screen.select("Open Codex")
                     self.assertEqual(screen.finish(), 0)
                     screen.wait_for("[Codex opens as personal")
                 self.assertEqual(self.active(), "personal")
                 self.assertEqual(self.launches()[-1]["account"], "personal")
+
+    def test_menu_signs_in_to_a_new_account(self):
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                name = "studio" + shell[:2]
+                with self.console(shell) as screen:
+                    screen.select("Sign in")
+                    screen.select("Sign in to another account")
+                    screen.wait_for("Name this Codex account")
+                    screen.note(f"types {name} and presses Enter")
+                    screen.press(name, "enter")
+                    screen.wait_for("Press Enter to finish in the browser")
+                    screen.note("finishes signing in")
+                    screen.press("enter")
+                    screen.wait_for(f"Open Codex as {name}?")
+                    screen.select("Not now")
+                    self.assertEqual(screen.finish(), 0)
+                self.assertEqual(self.active(), name)
+                self.assertTrue((self.home / f".codex-{name}" / "auth.json").is_file())
+
+    def test_menu_checks_quota_and_offers_the_best_account(self):
+        for shell in self.shells():
+            with self.subTest(shell=shell):
+                (self.central / ".codex-switch-active").write_text("work\n")
+                with self.console(shell) as screen:
+                    screen.select("Check quota")
+                    screen.wait_for("DASHBOARD", "What next?")
+                    screen.select("Switch to personal")
+                    screen.select("Not now")
+                    self.assertEqual(screen.finish(), 0)
+                self.assertEqual(self.active(), "personal")
 
     def test_continue_after_a_limit(self):
         for shell in self.shells():
@@ -243,7 +318,8 @@ class WindowsConsoleTests(unittest.TestCase):
             with self.subTest(shell=shell):
                 (self.central / ".codex-switch-active").write_text("personal\n")
                 with self.console(shell, "wrok") as screen:
-                    screen.wait_for("There is no account or command called wrok.", "closest match")
+                    screen.wait_for("There is no account or command called wrok.", "closest match", "esc cancel")
+                    screen.note("presses Enter")
                     screen.press("enter")
                     self.assertEqual(screen.finish(), 0)
                 self.assertEqual(self.active(), "work")
@@ -253,7 +329,8 @@ class WindowsConsoleTests(unittest.TestCase):
             with self.subTest(shell=shell):
                 (self.central / ".codex-switch-active").write_text("work\n")
                 with self.console(shell) as screen:
-                    screen.wait_for("Active account: work")
+                    screen.wait_for("Active account: work", "esc quit")
+                    screen.note("presses Esc")
                     screen.press("esc")
                     self.assertEqual(screen.finish(), 0)
                 self.assertEqual(self.active(), "work")

@@ -98,7 +98,8 @@ class Terminal:
             time.sleep(0.03)
 
     def row(self):
-        return next((line[2:] for line in self.text().splitlines() if line.startswith("❯ ")), "")
+        """The row under the pointer of the newest menu."""
+        return next((line[2:] for line in reversed(self.text().splitlines()) if line.startswith("❯ ")), "")
 
     def pointed_row(self):
         """The row under the pointer, once the menu is complete down to its last line."""
